@@ -170,4 +170,21 @@ renderer.update({...input,map,google:{maps},reducedMotion:true});
 renderer.clear();
 assert.equal(made.filter(o=>o.map===map).length,0);
 assert.equal(timers.size,0);
+
+const visibleGroup=group({region_center_lat:25.003,region_center_lng:121.003});
+assert.equal(geometry.latestVisibleRegion([visibleGroup],[{id:'group:'+visibleGroup.id,kind:'line'}]),visibleGroup);
+assert.equal(geometry.latestVisibleRegion([visibleGroup],[{id:'group:'+visibleGroup.id,kind:'point'}]),null);
+assert.equal(geometry.latestVisibleRegion([visibleGroup],[{id:'group:another',kind:'line'}]),null);
+let redraws=0;
+function redraw() {
+    redraws++;
+    renderer.update({...input,now:wall,map,google:{maps},onExpire:redraw});
+}
+redraw();
+assert.equal(redraws,1);
+wall=now+16000;
+[...timers.values()][0].callback();
+assert.equal(redraws,2,'one expiry refreshes the entire map including the center marker');
+assert.equal(made.filter(o=>o.map===map).length,0);
+assert.equal(timers.size,0);
 console.log('Dashboard node geometry: fixed-node persistence, explicit participation, freshness, hull, and renderer lifecycle passed');

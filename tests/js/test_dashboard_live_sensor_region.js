@@ -35,7 +35,7 @@ const context=vm.createContext({console,Date,Map,Set,Number,String,Math,Object,A
     nodeLocation:geometry.nodePosition,nodeState:()=>({text:'online'}),shortNodeId:id=>id,
     nodeMarkerIcon:()=>({}),v22DroneTargetIcon:()=>({}),simulationIsVisible:()=>false,
     groupLocation:g=>g?{lat:g.region_center_lat,lng:g.region_center_lng}:null,
-    groupTime:g=>Date.parse(g.last_event_time),groupLabel:g=>g.label,
+    groupTime:g=>Date.parse(g.last_event_time),groupLabel:g=>g.label,groupId:g=>String(g.id),
     isLiveTargetGroup:()=>true,isLiveTargetLabel:()=>true,trackPath:t=>t?.recent_points||[],
     liveDroneSensorEvidence:()=>[],liveSensorFallbackEstimate:()=>null,
     freshBackendLocatedGroup:()=>true,freshBackendMultiNodeEvidence:()=>true,
@@ -75,6 +75,21 @@ for(const count of [4,3,2,1,0,2,4]){
 state.runtime.localization_enabled=true;
 assert.equal(context.selectedOrLatestGroup().id,storedGroup.id);
 assert.equal(context.isFreshLiveTrack(storedTrack),true);
+
+// A visible region must get a marker in the same render, even when a fresh
+// unrelated track exists or the separate estimate selector has no result.
+const unrelated={...storedTrack,group_id:'another-group'};
+state.tracks.set(unrelated.id,unrelated);
+state.groups.set(storedGroup.id,{...storedGroup,alert_accepted_in_time:true,alert_expires_at:new Date(Date.now()+15000).toISOString()});
+context.selectedOrLatestGroup=()=>null;
+context.renderMap();
+assert.equal(geometry.buildGeometries({nodes,groups:renderedGroups}).at(0).kind,'polygon');
+assert.deepEqual(JSON.parse(JSON.stringify(context.estimateMarker.position)),{lat:25.005,lng:121.005});
+assert.equal(context.trackMarkers.size,1,'unrelated existing icon does not hide the region center');
+state.tracks.set(unrelated.id,{...unrelated,group_id:storedGroup.id});
+context.renderMap();
+assert.equal(context.estimateMarker,null,'a visible same-group track supplies the UAV icon');
+assert.equal(context.trackMarkers.size,1);
 nodes.forEach(n=>n.detection_state.received_at_ms=now-5000);
 state.runtime.localization_enabled=false;
 assert.equal(context.selectedOrLatestGroup(),null,'stale true states cannot freeze a target');

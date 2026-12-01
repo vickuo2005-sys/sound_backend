@@ -180,6 +180,17 @@
         for (const participant of solo.values()) output.push(geometry(`node:${participant.device_id}`, [participant], alertExpiry(participant.event, participant.time, duration)));
         return output;
     }
+    function latestVisibleRegion(groups, geometries) {
+        const visible = new Set(geometries
+            .filter(item => item.kind === 'line' || item.kind === 'polygon')
+            .map(item => item.id));
+        return rows(groups).filter(group => visible.has(`group:${groupId(group)}`)
+            && coordinate(group.region_center_lat ?? group.estimated_lat,
+                          group.region_center_lng ?? group.estimated_lng))
+            .sort((a,b) => (timestamp(b.region_updated_at) ?? groupTime(b) ?? 0)
+                         - (timestamp(a.region_updated_at) ?? groupTime(a) ?? 0))[0] ?? null;
+    }
+
     function createRenderer(options={}) {
         const overlays = new Map();
         const clock = options.clock || (() => Date.now());
@@ -246,14 +257,18 @@
             else stopFrame();
             if (items.length && schedule) {
                 const remaining = Math.max(1,Math.min(...items.map(item => item.expiresAt))-baseNow+1);
-                expiryTimer = schedule(() => { if (current) update({...current, now:baseNow+Math.max(0,clock()-epoch)}); }, remaining);
+                expiryTimer = schedule(() => {
+                    if (!current) return;
+                    if (typeof current.onExpire === 'function') current.onExpire();
+                    else update({...current, now:baseNow+Math.max(0,clock()-epoch)});
+                }, remaining);
                 expiryTimer?.unref?.();
             }
             return items;
         }
         return Object.freeze({update,clear});
     }
-    const api=Object.freeze({FRESH_MS,coordinate,nodePosition,mergeFixedLocations,mergeFixedNodes,memberIds,isDrone,isTargetGroup,convexHull,alertExpiryTime,alertAccepted,alertFresh,buildGeometries,createRenderer});
+    const api=Object.freeze({FRESH_MS,coordinate,nodePosition,mergeFixedLocations,mergeFixedNodes,memberIds,isDrone,isTargetGroup,convexHull,alertExpiryTime,alertAccepted,alertFresh,buildGeometries,latestVisibleRegion,createRenderer});
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.DashboardNodeGeometry = api;
 })(typeof window !== 'undefined' ? window : globalThis);
