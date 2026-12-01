@@ -84,6 +84,49 @@ function assertCleared(h, hasStatus) {
     }
 }
 
+function verifyLocalOfflineNodeHiding() {
+    const firstReport = '2026-11-28T00:00:00Z';
+    const offline = {...oldDevice, last_seen: firstReport};
+    const other = {device_id: 'node_A02', status: 'offline'};
+    const devices = [offline, other];
+    const storage = new Map();
+    const dialog = {close: () => { dialog.closed = true; }};
+    const error = {hidden: true};
+    const context = vm.createContext({
+        canonicalDevices: () => devices,
+        hiddenOfflineNodeKey: 'test-hidden-nodes',
+        nodeRemovalTarget: offline.device_id,
+        nodeRemovalDialog: dialog,
+        nodeRemovalError: error,
+        localStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)},
+        renderNodeStatus: () => {}, renderNodesView: () => {}, showToast: () => {},
+        fetch: () => { throw new Error('Hiding an offline node must not contact the server'); },
+    });
+    ['deviceOnline', 'readHiddenOfflineNodes', 'saveHiddenOfflineNodes', 'lastNodeReport', 'deviceSlots',
+        'submitNodeRemoval', 'restoreHiddenNodes'].forEach(name => include(context, name));
+    context.hiddenOfflineNodes = context.readHiddenOfflineNodes();
+    const submit = {preventDefault: () => {}};
+    assert(!html.includes('nodeRemovalToken'), 'Confirmation must not ask for a credential');
+    context.submitNodeRemoval(submit);
+    assert.equal(dialog.closed, true);
+    assert.equal(context.deviceSlots().map(device => device.device_id).join(','), other.device_id);
+    assert.equal(devices.length, 2, 'Hiding must not discard the node record');
+
+    context.hiddenOfflineNodes = context.readHiddenOfflineNodes();
+    assert.equal(context.deviceSlots().length, 1, 'Reload preserves hidden state');
+    offline.last_seen = '2026-11-29T00:00:00Z';
+    assert.equal(context.deviceSlots().length, 2, 'A newer report makes the node visible');
+    assert.equal(context.readHiddenOfflineNodes().size, 0);
+
+    context.submitNodeRemoval(submit);
+    context.restoreHiddenNodes();
+    assert.equal(context.deviceSlots().length, 2, 'The user can restore hidden nodes');
+    offline.status = 'online';
+    context.submitNodeRemoval(submit);
+    assert.equal(error.hidden, false, 'A node that came online during confirmation cannot be hidden');
+    assert.equal(context.deviceSlots().length, 2);
+}
+
 async function clearDuringSnapshot(kind, hasStatus) {
     const h = harness(hasStatus ? clearedDevice : null);
     const request = kind === 'full' ? h.context.refreshSnapshot('periodic') : h.context.refreshDeviceSnapshot();
@@ -116,6 +159,7 @@ async function clearDuringSnapshot(kind, hasStatus) {
 }
 
 (async () => {
+    verifyLocalOfflineNodeHiding();
     for (const kind of ['full', 'device']) {
         const h = harness();
         const request = kind === 'full' ? h.context.refreshSnapshot() : h.context.refreshDeviceSnapshot();

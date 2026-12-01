@@ -842,18 +842,15 @@
 
     <dialog id="nodeRemovalDialog" class="confirm-modal" aria-labelledby="nodeRemovalTitle" aria-describedby="nodeRemovalDescription">
         <form id="nodeRemovalForm">
-            <header><h2 id="nodeRemovalTitle">移除離線節點</h2></header>
+            <header><h2 id="nodeRemovalTitle">隱藏離線節點</h2></header>
             <div class="confirm-modal-body">
                 <div id="nodeRemovalTarget" class="confirm-node"></div>
-                <p id="nodeRemovalDescription">會刪除此節點的狀態與固定位置，保留歷史事件與音檔。若裝置重新回報，節點會再次出現。</p>
-                <div class="location-form">
-                    <label>管理授權碼<input id="nodeRemovalToken" type="password" required autocomplete="off" spellcheck="false"></label>
-                </div>
+                <p id="nodeRemovalDescription">從此瀏覽器的節點清單隱藏。裝置重新回報後會再次顯示，也可以在清單中還原。</p>
                 <p id="nodeRemovalError" role="alert" hidden></p>
             </div>
             <div class="confirm-modal-actions">
                 <button id="nodeRemovalCancel" class="action-button" type="button" autofocus>取消</button>
-                <button id="nodeRemovalSubmit" class="action-button danger" type="submit">確認移除</button>
+                <button class="action-button" type="submit">確認隱藏</button>
             </div>
         </form>
     </dialog>
@@ -876,6 +873,8 @@
         const classNamesZh = {Airplane: '航空器聲音', Car: '車輛聲音', Drone: '無人機聲音', Electric_saw: '電鋸聲音', Rainfall: '降雨聲音'};
         const classIcons = {Airplane: '✈', Car: '▣', Drone: '⌁', Electric_saw: '⌇', Rainfall: '≋'};
         const canonicalNodeSlots = ['node_A01', 'node_A02', 'node_A03', 'node_A04'];
+        const hiddenOfflineNodeKey = 'sound-detector.hidden-offline-nodes.v1';
+        const hiddenOfflineNodes = readHiddenOfflineNodes();
         const state = {
             events: [], devices: new Map(), fixedLocations: new Map(), locationsVersion:0, tracks: new Map(), groups: new Map(),
             health: null, runtime: null, backendConnected: false, wsConnected: false,
@@ -1285,8 +1284,29 @@
         function canonicalDevices() {
             return DashboardNodeGeometry.mergeFixedNodes([...state.devices.values()], [...state.fixedLocations.values()], canonicalNodeSlots);
         }
+        function readHiddenOfflineNodes() {
+            try { return new Map(JSON.parse(localStorage.getItem(hiddenOfflineNodeKey) || '[]')); }
+            catch (_) { return new Map(); }
+        }
+        function saveHiddenOfflineNodes() {
+            try { localStorage.setItem(hiddenOfflineNodeKey, JSON.stringify([...hiddenOfflineNodes])); }
+            catch (_) { /* Keep the choice in memory if browser storage is unavailable. */ }
+        }
+        function lastNodeReport(device) {
+            return Date.parse(device.last_seen) || 0;
+        }
         function deviceSlots() {
-            return canonicalDevices();
+            const devices = canonicalDevices();
+            let changed = false;
+            for (const device of devices) {
+                const previousReport = hiddenOfflineNodes.get(device.device_id);
+                if (previousReport !== undefined && (deviceOnline(device) || lastNodeReport(device) > previousReport)) {
+                    hiddenOfflineNodes.delete(device.device_id);
+                    changed = true;
+                }
+            }
+            if (changed) saveHiddenOfflineNodes();
+            return devices.filter(device => !hiddenOfflineNodes.has(device.device_id));
         }
         function latestTrack() { return [...state.tracks.values()].sort((a, b) => (parseTime(b.updated_at) || 0) - (parseTime(a.updated_at) || 0))[0] || null; }
         function groupId(group) { return String(group?.id ?? group?.group_id ?? ''); }
@@ -1798,6 +1818,7 @@
         function renderNodesView() {
             const grid = document.getElementById('nodeGrid');
             const devices = deviceSlots();
+            const restoreButton = hiddenOfflineNodes.size ? '<button class="action-button" type="button" data-restore-hidden-nodes>還原隱藏節點</button>' : '';
             if (!devices.some(device => device.device_id === state.selectedNodeId)) state.selectedNodeId = devices[0]?.device_id || null;
             const selected = devices.find(device => device.device_id === state.selectedNodeId);
             const nodeList = devices.map(device => {
@@ -1805,7 +1826,7 @@
                 const activity = device.is_listening === true ? '監聽中' : (device.is_listening === false ? '已停止' : '監聽狀態未知');
                 return `<button class="node-select-row ${device.device_id === state.selectedNodeId ? 'selected' : ''}" type="button" data-select-node="${safe(device.device_id)}" aria-pressed="${device.device_id === state.selectedNodeId}"><span class="node-shape" aria-hidden="true">${nodeShapeText(device.device_id)}</span><span class="node-select-copy"><strong>${safe(shortNodeId(device.device_id))}</strong><span>${safe(activity)} · ${mode === 'collection' ? '蒐集模式' : (mode === 'detection' ? '偵測模式' : '模式未知')} · ${safe(formatTime(device.last_seen))}</span></span><span class="state-text ${status.css}">${status.text}</span></button>`;
             }).join('');
-            if (!selected) { grid.innerHTML = '<div class="empty-state"><div><strong>沒有可選節點</strong>等待節點資料</div></div>'; return; }
+            if (!selected) { grid.innerHTML = `<div class="empty-state"><div><strong>沒有可選節點</strong>${restoreButton || '等待節點資料'}</div></div>`; return; }
             const status = nodeState(selected); const location = nodeLocation(selected); const mode = normalizedMode(selected);
             const rawLocation = (() => { const lat = finite(selected.raw_latitude ?? selected.latitude); const lng = finite(selected.raw_longitude ?? selected.longitude); return lat === null || lng === null ? null : {lat,lng}; })();
             const fixedLocation = (() => { const lat = finite(selected.fixed_latitude); const lng = finite(selected.fixed_longitude); return lat === null || lng === null ? null : {lat,lng}; })();
@@ -1813,9 +1834,9 @@
             const startCommand = selected.is_listening === true ? 'stop_listening' : 'start_listening';
             const startDisabled = baseReason || (!listeningKnown ? '監聽狀態尚未確認' : '');
             const liveAudioEnabled = state.runtime?.live_audio_enabled === true;
-            const removable = state.backendConnected && !deviceOnline(selected)
+            const canHide = !deviceOnline(selected)
                 && (state.devices.has(selected.device_id) || state.fixedLocations.has(selected.device_id));
-            grid.innerHTML = `<div class="node-control-layout"><article class="card"><div class="card-header"><h2 class="card-title">節點清單</h2><span class="badge legacy">${devices.filter(device=>state.devices.has(device.device_id)).length} 台已回報</span></div><div class="node-picker">${nodeList}</div></article>
+            grid.innerHTML = `<div class="node-control-layout"><article class="card"><div class="card-header"><h2 class="card-title">節點清單</h2><span class="badge legacy">${devices.filter(device=>state.devices.has(device.device_id)).length} 台已回報</span></div><div class="node-picker">${nodeList}${restoreButton}</div></article>
                 <article class="card selected-node-card"><div class="card-header"><div class="selected-node-title"><span class="node-shape" aria-hidden="true">${nodeShapeText(selected.device_id)}</span><div><h2 class="card-title">節點 ${safe(shortNodeId(selected.device_id))}</h2><span class="muted" style="font-size:11px">${safe(selected.device_id)}</span></div></div><span class="state-text ${status.css}">${status.text}</span></div><div class="selected-node-body">
                     <div class="node-detail-list"><div>監聽狀態<strong>${selected.is_listening === true ? '監聽中' : (selected.is_listening === false ? '已停止' : '—')}</strong></div><div>運作模式<strong>${mode === 'collection' ? '蒐集模式' : (mode === 'detection' ? '偵測模式' : '—')}</strong></div><div>目前採用位置 <span class="location-source-chip">${safe(displayLocationSource(selected))}</span><strong>${safe(formatCoordinate(location))}</strong></div><div>節點回報 GPS<strong>${safe(formatCoordinate(rawLocation))}${finite(selected.gps_accuracy_m) === null ? '' : ` · ${safe(formatMeters(selected.gps_accuracy_m))}`}</strong></div><div>AI 狀態<strong>${safe(selected.ai_status || '尚無回報')}</strong></div><div>後端連線<strong>${safe(selected.backend_status || '尚無回報')}</strong></div><div>最近回報<strong>${safe(formatDateTime(selected.last_seen))}</strong></div><div>最近事件<strong>${safe(formatDateTime(selected.last_event_at))}</strong></div><div>裝置識別碼<strong>${safe(selected.device_id)}</strong></div><div>目前固定位置<strong>${safe(formatCoordinate(fixedLocation))}</strong></div></div>
                     <section class="control-section"><h3 class="control-heading">自訂節點位置</h3><div class="control-row"><div class="control-copy"><span>事件融合與地圖的節點基準位置</span><strong>${fixedLocation ? `固定於 ${safe(formatCoordinate(fixedLocation))}` : '未設定；使用節點回報 GPS'}</strong></div><button class="action-button" type="button" data-edit-location>設定節點位置</button></div><div class="control-helper">${locationTokenRequired ? '儲存時請輸入授權碼。' : '點擊地圖選擇位置，確認後即可儲存。'}</div></section>
@@ -1824,28 +1845,24 @@
                     <section class="control-section"><h3 class="control-heading">指令狀態</h3>${commandStatusMarkup(selected)}</section>
                     <details class="advanced-control"><summary>進階控制</summary><div class="advanced-body"><strong>即時監聽</strong><p class="control-helper">${liveAudioEnabled ? '既有 live audio pipeline 已配置，但本頁尚未完成安全訂閱驗證；請暫用 Legacy Dashboard。' : '目前 staging 不可用。GCS 上傳狀態與 live monitoring 無關。'}</p><button class="action-button" type="button" disabled aria-disabled="true">開始即時監聽</button></div></details>
                     <button class="ghost-button" type="button" data-focus-selected style="margin-top:14px">在地圖查看</button>
-                    ${removable ? '<section class="control-section"><h3 class="control-heading">整理節點</h3><button class="action-button danger" type="button" data-remove-node>移除離線節點</button></section>' : ''}
+                    ${canHide ? '<section class="control-section"><h3 class="control-heading">整理節點</h3><button class="action-button" type="button" data-hide-node>隱藏離線節點</button></section>' : ''}
                 </div></article></div>`;
             grid.querySelectorAll('[data-select-node]').forEach(button => button.addEventListener('click', () => { state.selectedNodeId = button.dataset.selectNode; renderNodesView(); }));
             grid.querySelectorAll('[data-command]').forEach(button => button.addEventListener('click', () => openCommandConfirm(selected.device_id, button.dataset.command)));
             grid.querySelectorAll('[data-command-retry]').forEach(button => button.addEventListener('click', () => openCommandConfirm(selected.device_id, button.dataset.commandRetry)));
             grid.querySelector('[data-edit-location]')?.addEventListener('click', () => openLocationEditor(selected.device_id));
-            grid.querySelector('[data-remove-node]')?.addEventListener('click', () => openNodeRemoval(selected.device_id));
+            grid.querySelector('[data-hide-node]')?.addEventListener('click', () => openNodeRemoval(selected.device_id));
             grid.querySelector('[data-focus-selected]')?.addEventListener('click', () => { switchView('dashboard'); focusNodeOnMap(selected.device_id); });
         }
 
         const nodeRemovalDialog = document.getElementById('nodeRemovalDialog');
-        const nodeRemovalToken = document.getElementById('nodeRemovalToken');
         const nodeRemovalError = document.getElementById('nodeRemovalError');
-        const nodeRemovalSubmit = document.getElementById('nodeRemovalSubmit');
         const nodeRemovalCancel = document.getElementById('nodeRemovalCancel');
         let nodeRemovalTarget = null;
-        let nodeRemovalBusy = false;
 
         function openNodeRemoval(deviceId) {
             nodeRemovalTarget = deviceId;
             document.getElementById('nodeRemovalTarget').textContent = deviceId;
-            nodeRemovalToken.value = '';
             nodeRemovalError.hidden = true;
             nodeRemovalDialog.showModal();
         }
@@ -1857,40 +1874,28 @@
             renderAll();
         }
 
-        async function submitNodeRemoval(event) {
+        function submitNodeRemoval(event) {
             event.preventDefault();
-            if (nodeRemovalBusy || !nodeRemovalTarget || !nodeRemovalToken.value.trim()) return;
-            const deviceId = nodeRemovalTarget;
-            nodeRemovalBusy = true;
-            nodeRemovalSubmit.disabled = nodeRemovalCancel.disabled = true;
-            nodeRemovalError.hidden = true;
-            const token = nodeRemovalToken.value.trim();
-            nodeRemovalToken.value = '';
-            try {
-                const response = await fetch(`/device-status/${encodeURIComponent(deviceId)}`, {
-                    method: 'DELETE',
-                    headers: {'x-upload-token': token},
-                    signal: AbortSignal.timeout(10000),
-                });
-                if (response.status === 401) throw new Error('管理授權碼不正確。');
-                if (response.status === 409) throw new Error('節點已上線或仍連線，請等它離線後再試。');
-                if (response.status === 503) throw new Error('後端尚未設定管理授權碼。');
-                if (!response.ok) throw new Error('移除失敗，請確認後端連線後重試。');
-                const result = await response.json();
-                if (result.status !== 'success' || result.device_id !== deviceId) {
-                    throw new Error('後端回覆異常，請重新整理後確認節點狀態。');
-                }
-                removeNodeFromDashboard(deviceId);
-                nodeRemovalDialog.close();
-                showToast(`已移除節點 ${deviceId}`);
-            } catch (error) {
-                nodeRemovalError.textContent = error.message || '移除失敗。';
+            const device = canonicalDevices().find(item => item.device_id === nodeRemovalTarget);
+            if (!device) { nodeRemovalDialog.close(); return; }
+            if (deviceOnline(device)) {
+                nodeRemovalError.textContent = '節點已上線。';
                 nodeRemovalError.hidden = false;
-                nodeRemovalToken.focus();
-            } finally {
-                nodeRemovalBusy = false;
-                nodeRemovalSubmit.disabled = nodeRemovalCancel.disabled = false;
+                return;
             }
+            hiddenOfflineNodes.set(device.device_id, lastNodeReport(device));
+            saveHiddenOfflineNodes();
+            nodeRemovalDialog.close();
+            renderNodeStatus();
+            renderNodesView();
+            showToast(`已隱藏節點 ${device.device_id}`);
+        }
+
+        function restoreHiddenNodes() {
+            hiddenOfflineNodes.clear();
+            saveHiddenOfflineNodes();
+            renderNodeStatus();
+            renderNodesView();
         }
 
         function openNodeControl(deviceId) {
@@ -2817,10 +2822,9 @@
         document.getElementById('locationCancel').addEventListener('click', closeLocationEditor);
         document.getElementById('nodeRemovalForm').addEventListener('submit', submitNodeRemoval);
         nodeRemovalCancel.addEventListener('click', () => nodeRemovalDialog.close());
-        nodeRemovalDialog.addEventListener('cancel', event => { if (nodeRemovalBusy) event.preventDefault(); });
-        nodeRemovalDialog.addEventListener('close', () => {
-            nodeRemovalTarget = null;
-            nodeRemovalToken.value = '';
+        nodeRemovalDialog.addEventListener('close', () => { nodeRemovalTarget = null; });
+        document.getElementById('nodeGrid').addEventListener('click', event => {
+            if (event.target.closest('[data-restore-hidden-nodes]')) restoreHiddenNodes();
         });
         document.getElementById('locationSave').addEventListener('click', saveFixedLocation);
         document.getElementById('locationClear').addEventListener('click', clearFixedLocation);
