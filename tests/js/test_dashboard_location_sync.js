@@ -56,6 +56,7 @@ function harness(deleteDevice = null) {
         renderAll: () => {}, renderMetrics: () => {}, renderNodeStatus: () => {},
         renderNodesView: () => {}, renderHealth: () => {}, renderMap: () => {},
         renderCommandBar: () => {}, renderOverview: () => {},
+        refreshMissedEvents: () => {},
     });
     ['finite', 'upsertDevice', 'updateFixedLocationCache', 'refreshSnapshot', 'refreshDeviceSnapshot',
         'clearFixedLocation', 'removeNodeFromDashboard', 'handleWebSocketMessage'].forEach(name => include(context, name));
@@ -164,6 +165,29 @@ async function clearDuringSnapshot(kind, hasStatus) {
 
 (async () => {
     verifyLocalOfflineNodeHiding();
+    const missed = harness();
+    const eventTime = '2026-12-01T01:35:00Z';
+    const reportedAt = Date.parse(eventTime);
+    const event = {event_id:'missed-alert',timestamp:eventTime,classification:{model_label:'aircraft'}};
+    missed.state.devices.set('node_A01',{device_id:'node_A01',status:'online',is_listening:true,last_event_id:event.event_id,last_event_at:eventTime});
+    Object.assign(missed.context,{
+        document:{hidden:false}, missedEventPollInFlight:false,
+        deviceOnline:device => device.status==='online', parseTime:value => Date.parse(value)||null,
+    });
+    include(missed.context,'refreshMissedEvents');
+    include(missed.context,'upsertEvent');
+    await missed.context.refreshMissedEvents(reportedAt+30001);
+    assert.equal(missed.pending.length,0,'An old node report must not cause event polling');
+    const recovery = missed.context.refreshMissedEvents(reportedAt+4000);
+    await missed.context.refreshMissedEvents(reportedAt+4000);
+    assert.equal(missed.pending.length,1,'Only one recovery request runs at a time');
+    assert.equal(missed.pending[0].url,'/events?limit=20');
+    missed.pending[0].resolve({events:[event]});
+    await recovery;
+    assert.equal(missed.state.events[0].event_id,event.event_id,'Recover the event missed by WebSocket');
+    await missed.context.refreshMissedEvents(reportedAt+5000);
+    assert.equal(missed.pending.length,1,'An already received event does not trigger a recovery request');
+
     for (const kind of ['full', 'device']) {
         const h = harness();
         const request = kind === 'full' ? h.context.refreshSnapshot() : h.context.refreshDeviceSnapshot();

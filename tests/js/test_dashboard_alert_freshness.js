@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const visuals = require('../../static/dashboard_map_visuals.js');
 const geometry = require('../../static/dashboard_node_geometry.js');
+const {createMapAlertDisplay} = require('../../static/dashboard_live_map_patch.js');
 
 const now = Date.parse('2026-10-06T00:00:30Z');
 const iso = value => new Date(value).toISOString();
@@ -68,4 +69,27 @@ assert.equal(geometry.buildGeometries({nodes,groups:[],events:[{
     classification:{model_label:'Drone',is_target:true}
 }],now}).length,0,'old payloads keep the legacy freshness fallback');
 
-console.log('Dashboard alert contract and live-map latency guards passed');
+const display = createMapAlertDisplay();
+const shortEvent = {...acceptedLateEvent, alert_expires_at:iso(now+10)};
+assert.equal(display.present('event', shortEvent.event_id, shortEvent, now, false), shortEvent,
+    'a hidden map must not start the minimum visible duration');
+const firstDisplay = display.present('event', shortEvent.event_id, shortEvent, now, true);
+assert.equal(firstDisplay.alert_expires_at, iso(now+2000), 'a 10 ms remainder gets two seconds of map visibility');
+assert.equal(display.present('event', shortEvent.event_id, {...shortEvent}, now+1000, true).alert_expires_at, iso(now+2000),
+    'receiving the same event again does not restart its hold');
+assert.equal(geometry.buildGeometries({nodes,events:[firstDisplay],now:now+1999}).length,1);
+display.prune(now+2001);
+assert.equal(display.present('event', shortEvent.event_id, shortEvent, now+2001, true), shortEvent,
+    'a polling replay cannot revive an expired event');
+assert.equal(shortEvent.alert_expires_at, iso(now+10), 'the canonical event must retain its backend expiry');
+
+const rejected = {...shortEvent,event_id:'rejected',alert_accepted_in_time:false};
+assert.equal(display.present('event', rejected.event_id, rejected, now, true), rejected);
+const normal = {...acceptedLateEvent,event_id:'normal'};
+assert.equal(display.present('event', normal.event_id, normal, now, true), normal);
+assert.equal(display.present('event', normal.event_id, normal, expiresAt-1, true), normal,
+    'a warning displayed for longer than two seconds keeps the original expiry');
+const shortGroup = {...acceptedLateGroup, alert_expires_at:iso(now+10)};
+assert.equal(display.present('group', shortGroup.id, shortGroup, now, true).alert_expires_at, iso(now+2000));
+
+console.log('Dashboard alert contract, two-second minimum, and live-map latency guards passed');

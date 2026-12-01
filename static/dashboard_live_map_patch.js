@@ -3,6 +3,7 @@
 
     const FALLBACK_FRESH_MS=15000;
     const DETECTION_STATE_STALE_MS=4000;
+    const MIN_MAP_ALERT_VISIBLE_MS=2000;
     const MAX_SAMPLES=256;
 
     function nearestRank(values,percentile){
@@ -34,6 +35,22 @@
         const helper=root.DashboardNodeGeometry?.alertFresh;
         if(typeof helper==='function')return helper(value,fallbackTime,now,duration);
         return Number.isFinite(fallbackTime)&&Number.isFinite(now)&&now-fallbackTime>=-2000&&now-fallbackTime<=duration;
+    }
+    function createMapAlertDisplay(){
+        const deadlines=new Map();
+        return {
+            prune(now){
+                for(const [key,deadline] of deadlines)if(deadline<now)deadlines.delete(key);
+            },
+            present(kind,id,value,now,canDisplay){
+                const expires=timeMs(value?.alert_expires_at??value?.dashboard_presentation?.alert_expires_at);
+                if(!id||expires===null||value.alert_accepted_in_time===false||value.dashboard_presentation?.alert_accepted_in_time===false)return value;
+                const key=JSON.stringify([kind,id,expires]);
+                if(canDisplay&&expires>=now&&!deadlines.has(key))deadlines.set(key,Math.max(expires,now+MIN_MAP_ALERT_VISIBLE_MS));
+                const deadline=deadlines.get(key);
+                return deadline>expires?{...value,alert_expires_at:new Date(deadline).toISOString()}:value;
+            }
+        };
     }
     function terminalGroup(group){
         return ['closed','expired','ended','inactive'].includes(String(group?.status||'').toLowerCase());
@@ -303,53 +320,53 @@
         // Historical events/groups stay in state for audit/history, but when a node
         // supports inference-window telemetry its current true/false state is the
         // authoritative source for live warning membership.
-        if(typeof renderMap==='function'){
-            const baseRenderMap=renderMap;
-            renderMap=function(){
+        const mapAlertDisplay=createMapAlertDisplay();
+        let renderingMap=false;
+        function wrapMapRenderer(render,coordinateFallback=false){
+            return function(){
+                // The Google renderer can delegate to the coordinate renderer during map startup.
+                if(renderingMap)return render.apply(this,arguments);
                 const now=Date.now(),devices=currentDevices();
                 const originalGroups=state.groups,originalEvents=state.events;
                 const previousFrame=sensorRegionFrame;
-                if(useRealtimeSensorRegion())sensorRegionFrame=currentSensorRegion(now);
-                if(originalGroups instanceof Map){
-                    state.groups=new Map([...originalGroups.entries()].map(([id,group])=>[id,sanitizeGroupForLive(group,devices,now)]));
-                }
-                state.events=sanitizeEventsForLive(originalEvents,devices,now);
-                if(useRealtimeSensorRegion()){
-                    const region=currentSensorRegion(now);
-                    state.groups=new Map(region?[[region.id,region]]:[]);
-                    state.events=[];
-                }
+                const googleMapReady=typeof map!=='undefined'&&!!map&&!!root.google?.maps;
+                if(!coordinateFallback&&!googleMapReady&&typeof renderCoordinateFallback==='function')return render.apply(this,arguments);
+                const canDisplay=!root.document.hidden&&!!root.document.getElementById('view-dashboard')?.classList?.contains('active');
+                mapAlertDisplay.prune(now);
+                renderingMap=true;
                 try{
-                    const result=baseRenderMap.apply(this,arguments);
-                    applyRealtimeNodeMarkerState(devices,now);
+                    if(useRealtimeSensorRegion()){
+                        sensorRegionFrame=currentSensorRegion(now);
+                        const region=currentSensorRegion(now);
+                        state.groups=new Map(region?[[region.id,region]]:[]);
+                        state.events=[];
+                    }else{
+                        if(originalGroups instanceof Map){
+                            state.groups=new Map([...originalGroups].map(([id,group])=>{
+                                const live=sanitizeGroupForLive(group,devices,now);
+                                return [id,live?.active_device_ids?.length&&!terminalGroup(live)&&isLiveTargetGroup(live)
+                                    ?mapAlertDisplay.present('group',id,live,now,canDisplay):live];
+                            }));
+                        }
+                        state.events=sanitizeEventsForLive(originalEvents,devices,now).map(event=>{
+                            const label=String(event?.classification?.model_label??event?.dashboard_presentation?.model_label??event?.label??'').toLowerCase();
+                            return ['drone','aircraft','uav','airplane'].includes(label)
+                                ?mapAlertDisplay.present('event',event?.event_id,event,now,canDisplay):event;
+                        });
+                    }
+                    const result=render.apply(this,arguments);
+                    if(!coordinateFallback)applyRealtimeNodeMarkerState(devices,now);
                     return result;
                 }finally{
                     state.groups=originalGroups;
                     state.events=originalEvents;
                     sensorRegionFrame=previousFrame;
+                    renderingMap=false;
                 }
             };
         }
-        if(typeof renderCoordinateFallback==='function'){
-            const baseFallback=renderCoordinateFallback;
-            renderCoordinateFallback=function(){
-                const now=Date.now(),devices=currentDevices();
-                const originalGroups=state.groups,originalEvents=state.events;
-                const previousFrame=sensorRegionFrame;
-                if(useRealtimeSensorRegion())sensorRegionFrame=currentSensorRegion(now);
-                if(originalGroups instanceof Map){
-                    state.groups=new Map([...originalGroups.entries()].map(([id,group])=>[id,sanitizeGroupForLive(group,devices,now)]));
-                }
-                state.events=sanitizeEventsForLive(originalEvents,devices,now);
-                if(useRealtimeSensorRegion()){
-                    const region=currentSensorRegion(now);
-                    state.groups=new Map(region?[[region.id,region]]:[]);
-                    state.events=[];
-                }
-                try{return baseFallback.apply(this,arguments);}
-                finally{state.groups=originalGroups;state.events=originalEvents;sensorRegionFrame=previousFrame;}
-            };
-        }
+        if(typeof renderMap==='function')renderMap=wrapMapRenderer(renderMap);
+        if(typeof renderCoordinateFallback==='function')renderCoordinateFallback=wrapMapRenderer(renderCoordinateFallback,true);
 
         if(typeof liveDroneSensorEvidence==='function'){
             liveDroneSensorEvidence=function(now=Date.now()){
@@ -501,7 +518,7 @@
     }
 
     const api=Object.freeze({
-        FALLBACK_FRESH_MS,DETECTION_STATE_STALE_MS,MAX_SAMPLES,nearestRank,pushBounded,numberOrNull,timeMs,backendAlertFresh,percentileText,afterTwoFrames,
+        FALLBACK_FRESH_MS,DETECTION_STATE_STALE_MS,MAX_SAMPLES,nearestRank,pushBounded,numberOrNull,timeMs,backendAlertFresh,createMapAlertDisplay,percentileText,afterTwoFrames,
         liveNodeEligible,detectionStatePayload,realtimeDetectionState,rawGroupDeviceIds,liveGroupDeviceIdsFrom,sanitizeGroupForLive,sanitizeEventsForLive,sensorRegionFromEvidence,
         groupHasLocation,trackHasLocation,associatedGroupId,groupObservationTime,trackObservationTime,groupIsNewerThanAssociatedTrack,install
     });

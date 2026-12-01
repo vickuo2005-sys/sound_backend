@@ -908,6 +908,7 @@
         let wsRetryAttempt = 0;
         let toastTimer = null;
         let deviceSnapshotPollInFlight = false;
+        let missedEventPollInFlight = false;
         let eventDetailSignature = null;
         let audioEvidenceView = null;
         let audioEvidenceKey = null;
@@ -1483,6 +1484,7 @@
                 state.devices.clear();
                 result.devices.forEach(upsertDevice);
                 deviceUpdates.forEach(upsertDevice);
+                void refreshMissedEvents();
                 state.lastUpdate = new Date();
                 renderMetrics();
                 renderNodeStatus();
@@ -1502,6 +1504,33 @@
                     state.pendingSnapshotReason = null;
                     await refreshSnapshot(reason);
                 }
+            }
+        }
+
+        async function refreshMissedEvents(now = Date.now()) {
+            if (document.hidden || missedEventPollInFlight || state.snapshotInFlight) return;
+            const knownIds = new Set(state.events.map(event => event.event_id));
+            const hasMissingEvent = [...state.devices.values()].some(device => {
+                const reportedAt = parseTime(device.last_event_at);
+                return deviceOnline(device) && device.is_listening !== false && device.last_event_id
+                    && !knownIds.has(device.last_event_id) && reportedAt !== null
+                    && now - reportedAt >= -2000 && now - reportedAt <= 30000;
+            });
+            if (!hasMissingEvent) return;
+            missedEventPollInFlight = true;
+            try {
+                const result = await fetchJson('/events?limit=20', 8000);
+                if (!Array.isArray(result.events)) return;
+                const currentIds = new Set(state.events.map(event => event.event_id));
+                const missing = result.events.filter(event => event?.event_id && !currentIds.has(event.event_id));
+                if (!missing.length) return;
+                missing.forEach(upsertEvent);
+                state.eventsAt = Date.now();
+                renderAll();
+            } catch (_) {
+                // The next device poll can retry the same missing event.
+            } finally {
+                missedEventPollInFlight = false;
             }
         }
 
