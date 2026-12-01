@@ -127,7 +127,8 @@ def test_live_map_restores_v2_2_sensor_region_and_track_presence() -> None:
     assert "function freshBackendMultiNodeEvidence(now=Date.now())" in html
     assert "function freshBackendLocatedGroup(now=Date.now())" in html
     assert "const liveGroups=geometryFallback?[...state.groups.values(),geometryFallback]:[...state.groups.values()]" in html
-    assert "const estimate = selectedOrLatestGroup(),estimateLocation=groupLocation(estimate)" in html
+    assert "DashboardNodeGeometry.latestVisibleRegion(liveGroups,nodeGeometries)" in html
+    assert "visibleRegion || selectedOrLatestGroup()" in html
     assert "estimate && estimateLocation && !hasFreshDroneTrack" in html
 
     # Preserve the current Dashboard icon language while restoring V2.2 behavior.
