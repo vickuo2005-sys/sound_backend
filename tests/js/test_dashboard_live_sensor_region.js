@@ -12,6 +12,7 @@ const storedGroup={id:'old-four',status:'ACTIVE',label:'Drone',reporting_device_
 const storedTrack={id:'old-track',label:'Drone',status:'ACTIVE',recent_points:[{lat:25.005,lng:121.005}]};
 const state={runtime:{localization_enabled:false},groups:new Map([[storedGroup.id,storedGroup]]),
     tracks:new Map([[storedTrack.id,storedTrack]]),events:[],selectedGroupId:null};
+const hiddenOfflineNodes=new Map();
 let renderedGroups;
 class Marker{
     constructor(options){this.setOptions(options);}
@@ -30,6 +31,7 @@ const context=vm.createContext({console,Date,Map,Set,Number,String,Math,Object,A
     nodeMarkers:new Map(),trackMarkers:new Map(),trackLines:new Map(),trackDirectionLines:new Map(),
     estimateMarker:null,estimateCircle:null,detectionMarker:null,uncertaintyCircle:null,
     canonicalDevices:()=>nodes,deviceOnline:device=>device.status==='online',
+    hiddenOfflineNodes,saveHiddenOfflineNodes:()=>{},
     nodeLocation:geometry.nodePosition,nodeState:()=>({text:'online'}),shortNodeId:id=>id,
     nodeMarkerIcon:()=>({}),v22DroneTargetIcon:()=>({}),simulationIsVisible:()=>false,
     groupLocation:g=>g?{lat:g.region_center_lat,lng:g.region_center_lng}:null,
@@ -49,7 +51,7 @@ function include(name){
     const tail=html.slice(start+1),next=tail.search(/^ {8}(?:async )?function |^ {8}window\./m);
     vm.runInContext(html.slice(start,start+1+next),context);
 }
-include('renderMap');
+['lastNodeReport','deviceSlots','renderMap'].forEach(include);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'../../static/dashboard_live_map_patch.js'),'utf8'),context);
 const groups=state.groups,tracks=state.tracks,events=state.events;
 for(const count of [4,3,2,1,0,2,4]){
@@ -77,4 +79,35 @@ nodes.forEach(n=>n.detection_state.received_at_ms=now-5000);
 state.runtime.localization_enabled=false;
 assert.equal(context.selectedOrLatestGroup(),null,'stale true states cannot freeze a target');
 assert.equal(patch.sensorRegionFromEvidence([{device:{device_id:'bad'},position:{lat:Infinity,lng:121}}]),null);
+
+const demoNodes=['node_demo_first','node_demo_second'].map((device_id,index)=>({
+    device_id,status:'offline',last_seen:new Date(now-86400000).toISOString(),
+    marker_latitude:24+index,marker_longitude:120,
+}));
+nodes.push(...demoNodes);
+context.renderMap();
+const demoMarkers=demoNodes.map(node=>context.nodeMarkers.get(node.device_id));
+assert(demoMarkers.every(Boolean),'Both offline nodes start with map pins');
+demoNodes.forEach(node=>hiddenOfflineNodes.set(node.device_id,context.lastNodeReport(node)));
+context.renderMap();
+context.renderMap();
+assert(demoMarkers.every(marker=>marker.getMap()===null),'Hidden markers are detached');
+assert(demoNodes.every(node=>!context.nodeMarkers.has(node.device_id)),'A refresh must not recreate hidden pins');
+assert.equal(context.nodeMarkers.size,4,'Other node pins are unchanged');
+
+const elements={coordinatePlot:{insertAdjacentHTML(_position, html){this.innerHTML=html+this.innerHTML;}},coordinateFooter:{}};
+const mapDocument=context.document;
+Object.assign(context,{
+    document:{getElementById:id=>elements[id]},safe:String,nodeShapeText:()=> '●',
+});
+include('renderCoordinateFallback');
+context.renderCoordinateFallback();
+assert(!elements.coordinatePlot.innerHTML.includes('node_demo_'),'Coordinate fallback also hides both pins');
+context.document=mapDocument;
+
+demoNodes[0].last_seen=new Date(now).toISOString();
+context.renderMap();
+assert(context.nodeMarkers.has(demoNodes[0].device_id),'A fresh report restores the corresponding pin');
+assert(!context.nodeMarkers.has(demoNodes[1].device_id));
+assert.equal(state.events,events);
 console.log('Live region map: 4→3→2→1→0→2→4, stored track precedence, history, clock skew and localization isolation passed');

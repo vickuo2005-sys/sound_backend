@@ -92,6 +92,7 @@ function verifyLocalOfflineNodeHiding() {
     const storage = new Map();
     const dialog = {close: () => { dialog.closed = true; }};
     const error = {hidden: true};
+    let mapRenders = 0;
     const context = vm.createContext({
         canonicalDevices: () => devices,
         hiddenOfflineNodeKey: 'test-hidden-nodes',
@@ -99,6 +100,7 @@ function verifyLocalOfflineNodeHiding() {
         nodeRemovalDialog: dialog,
         nodeRemovalError: error,
         localStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)},
+        mapInfoWindow: null, renderMap: () => { mapRenders++; },
         renderNodeStatus: () => {}, renderNodesView: () => {}, showToast: () => {},
         fetch: () => { throw new Error('Hiding an offline node must not contact the server'); },
     });
@@ -109,6 +111,7 @@ function verifyLocalOfflineNodeHiding() {
     assert(!html.includes('nodeRemovalToken'), 'Confirmation must not ask for a credential');
     context.submitNodeRemoval(submit);
     assert.equal(dialog.closed, true);
+    assert.equal(mapRenders, 1, 'Hiding refreshes the live map immediately');
     assert.equal(context.deviceSlots().map(device => device.device_id).join(','), other.device_id);
     assert.equal(devices.length, 2, 'Hiding must not discard the node record');
 
@@ -120,6 +123,7 @@ function verifyLocalOfflineNodeHiding() {
 
     context.submitNodeRemoval(submit);
     context.restoreHiddenNodes();
+    assert.equal(mapRenders, 3, 'Restoring refreshes the live map immediately');
     assert.equal(context.deviceSlots().length, 2, 'The user can restore hidden nodes');
     offline.status = 'online';
     context.submitNodeRemoval(submit);

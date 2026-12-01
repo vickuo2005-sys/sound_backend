@@ -845,7 +845,7 @@
             <header><h2 id="nodeRemovalTitle">隱藏離線節點</h2></header>
             <div class="confirm-modal-body">
                 <div id="nodeRemovalTarget" class="confirm-node"></div>
-                <p id="nodeRemovalDescription">從此瀏覽器的節點清單隱藏。裝置重新回報後會再次顯示，也可以在清單中還原。</p>
+                <p id="nodeRemovalDescription">從此瀏覽器的節點清單與即時地圖隱藏。裝置重新回報後會再次顯示，也可以在清單中還原。</p>
                 <p id="nodeRemovalError" role="alert" hidden></p>
             </div>
             <div class="confirm-modal-actions">
@@ -1888,6 +1888,8 @@
             nodeRemovalDialog.close();
             renderNodeStatus();
             renderNodesView();
+            mapInfoWindow?.close();
+            renderMap();
             showToast(`已隱藏節點 ${device.device_id}`);
         }
 
@@ -1896,6 +1898,7 @@
             saveHiddenOfflineNodes();
             renderNodeStatus();
             renderNodesView();
+            renderMap();
         }
 
         function openNodeControl(deviceId) {
@@ -2326,7 +2329,8 @@
                 footer.textContent = 'SIMULATION · 未經實地驗證';
                 return;
             }
-            const points = canonicalDevices().map(device => {
+            const devices = deviceSlots();
+            const points = devices.map(device => {
                 const location = nodeLocation(device);
                 return location ? {kind:'node', id:device.device_id, label:shortNodeId(device.device_id), location, online:deviceOnline(device)} : null;
             }).filter(Boolean);
@@ -2347,7 +2351,7 @@
             const lngSpan = maxLng - minLng || 0.001;
             const fallbackNow=Date.now(),fallbackSensor=liveSensorFallbackEstimate(fallbackNow),fallbackGeometry=!freshBackendMultiNodeEvidence(fallbackNow)?fallbackSensor:null;
             const fallbackGroups=fallbackGeometry?[...state.groups.values(),fallbackGeometry]:[...state.groups.values()];
-            const geometries=DashboardNodeGeometry.buildGeometries({nodes:canonicalDevices(),groups:fallbackGroups,events:state.events,now:fallbackNow});
+            const geometries=DashboardNodeGeometry.buildGeometries({nodes:devices,groups:fallbackGroups,events:state.events,now:fallbackNow});
             const activeFallbackNodeIds=new Set(geometries.flatMap(item=>item.deviceIds));
             plot.innerHTML = points.map(point => {
                 const left = 8 + ((point.location.lng - minLng) / lngSpan) * 84;
@@ -2540,16 +2544,17 @@
         }
         function startTrackReplay(id) { return window.DashboardOperationsUI?.start(id); }
         function renderMap() {
+            const devices = deviceSlots();
             const now=Date.now(),sensorFallback=liveSensorFallbackEstimate(now),geometryFallback=!freshBackendMultiNodeEvidence(now)?sensorFallback:null;
             const updateNodeMarkerPulse=(activeIds)=>nodeMarkers.forEach((marker,id)=>{
-                const device=canonicalDevices().find(item=>item.device_id===id);if(!device)return;
+                const device=devices.find(item=>item.device_id===id);if(!device)return;
                 const online=deviceOnline(device),active=online&&activeIds.has(id),key=`${online?'1':'0'}:${active?'1':'0'}`;
                 if(marker.__dashboardAlertKey===key)return;
                 marker.setIcon(nodeMarkerIcon(device,online,active));
                 marker.__dashboardAlertKey=key;
             });
             const liveGroups=geometryFallback?[...state.groups.values(),geometryFallback]:[...state.groups.values()];
-            const nodeGeometries=nodeAlertRenderer.update({map,google:window.google,nodes:canonicalDevices(),groups:liveGroups,events:state.events,now,animate:!document.hidden && document.getElementById('view-dashboard').classList.contains('active'),onPulse:updateNodeMarkerPulse});
+            const nodeGeometries=nodeAlertRenderer.update({map,google:window.google,nodes:devices,groups:liveGroups,events:state.events,now,animate:!document.hidden && document.getElementById('view-dashboard').classList.contains('active'),onPulse:updateNodeMarkerPulse});
             const activeReportingNodeIds=new Set(nodeGeometries.flatMap(item=>item.deviceIds));
             if (!map || !window.google?.maps) {
                 const fallback = document.getElementById('mapFallback');
@@ -2558,7 +2563,7 @@
                 return;
             }
             const activeNodeIds = new Set();
-            canonicalDevices().forEach(device => {
+            devices.forEach(device => {
                 const position = nodeLocation(device); if (!position) return;
                 activeNodeIds.add(device.device_id);
                 const operationalOpacity = simulationIsVisible() ? .28 : 1;
@@ -2652,7 +2657,7 @@
         function fitMap() {
             if (!map || !window.google?.maps) { showToast('地圖尚未載入'); return; }
             const bounds = new google.maps.LatLngBounds(); let count = 0;
-            canonicalDevices().forEach(device => { const location = nodeLocation(device); if (location) { bounds.extend(location); count++; } });
+            deviceSlots().forEach(device => { const location = nodeLocation(device); if (location) { bounds.extend(location); count++; } });
             const estimateLocation = groupLocation(selectedOrLatestGroup()); if (estimateLocation) { bounds.extend(estimateLocation); count++; }
             const liveTrack=[...state.tracks.values()].filter(track=>isFreshLiveTrack(track)).sort((a,b)=>liveTrackTime(b)-liveTrackTime(a))[0];
             const liveTrackPoint=trackPath(liveTrack).at(-1);if(liveTrackPoint){bounds.extend({lat:liveTrackPoint.lat,lng:liveTrackPoint.lng});count++;}
@@ -2660,12 +2665,12 @@
             if (count) map.fitBounds(bounds, 70); else showToast('目前沒有可縮放的位置資料');
         }
         function focusNodeOnMap(deviceId) {
-            const device = canonicalDevices().find(d => d.device_id === deviceId); const location = nodeLocation(device);
+            const device = deviceSlots().find(d => d.device_id === deviceId); const location = nodeLocation(device);
             if (!map || !location) { showToast('此節點沒有可用地圖位置'); return; }
             map.panTo(location); map.setZoom(Math.max(map.getZoom() || 12, 16)); showNodeInfo(deviceId);
         }
         function showNodeInfo(deviceId) {
-            const device = canonicalDevices().find(d => d.device_id === deviceId); const marker = nodeMarkers.get(deviceId); if (!device || !marker || !mapInfoWindow) return;
+            const device = deviceSlots().find(d => d.device_id === deviceId); const marker = nodeMarkers.get(deviceId); if (!device || !marker || !mapInfoWindow) return;
             const status = nodeState(device); const location = nodeLocation(device);
             mapInfoWindow.setContent(`<div style="color:#0f172a;min-width:180px"><strong>節點 ${safe(shortNodeId(device.device_id))}</strong><br>${safe(status.text)} · ${device.is_listening === true ? 'Listening' : 'Not listening'}<br>GPS ${location ? `${location.lat.toFixed(6)}, ${location.lng.toFixed(6)}` : '—'}<br>AI ${safe(device.ai_status || '尚無回報')}<br>Queue ${safe(device.last_upload_status || '尚無回報')}<br>Last seen ${safe(formatDateTime(device.last_seen))}</div>`);
             mapInfoWindow.open({map, anchor:marker});
