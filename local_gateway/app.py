@@ -7,12 +7,12 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .config import Settings
-from .contracts import NodeReport, utc_ms
+from .contracts import MAX_TIMESTAMP_MS, NodeReport, utc_ms
 from .store import Store
 from .uploader import retry_delay_ms, upload
 
@@ -141,6 +141,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/stats", dependencies=[authorized])
     def stats():
         return {"backend_mode": settings.backend_mode, **store.stats()}
+
+    @app.get("/debug/report-timing", dependencies=[authorized])
+    def report_timing(
+        device_id: Annotated[str, Query(min_length=1, max_length=160)],
+        timestamp_ms: Annotated[int, Query(ge=0, le=MAX_TIMESTAMP_MS)],
+    ):
+        return {"reports": store.report_timing(device_id, timestamp_ms)}
 
     @app.get("/debug/last-batch", dependencies=[authorized])
     def last_batch():

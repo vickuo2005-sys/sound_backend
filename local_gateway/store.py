@@ -233,6 +233,25 @@ class Store:
             "last_upload": None if latest is None else dict(latest),
         }
 
+    def report_timing(self, device_id: str, timestamp_ms: int) -> list[dict]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT inbox.device_id,
+                    json_extract(inbox.body, '$.timestamp_ms') AS timestamp_ms,
+                    json_extract(inbox.body, '$.event_id') AS event_id,
+                    inbox.queued_at_ms AS gateway_received_at_ms,
+                    outbox.state AS batch_state,
+                    outbox.result_at_ms AS batch_upload_result_at_ms,
+                    outbox.latency_ms AS batch_http_latency_ms
+                FROM inbox LEFT JOIN outbox ON outbox.id = inbox.outbox_id
+                WHERE inbox.device_id = ? AND json_extract(inbox.body, '$.timestamp_ms') = ?
+                ORDER BY inbox.id DESC LIMIT 32
+                """,
+                (device_id, timestamp_ms),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def last_batch(self) -> str | None:
         with self.connect() as connection:
             row = connection.execute("SELECT body FROM outbox ORDER BY id DESC LIMIT 1").fetchone()
