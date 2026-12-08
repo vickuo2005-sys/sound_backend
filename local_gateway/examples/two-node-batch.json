@@ -1,0 +1,32 @@
+{
+  "schema_version": "gateway.telemetry.batch.v1",
+  "gateway_id": "gateway-01",
+  "reports": [
+    {
+      "device_id": "node_01",
+      "timestamp_ms": 1794650400000,
+      "gps_time_ms": 1794650400000,
+      "latitude": 25.0478,
+      "longitude": 121.517,
+      "detected": true,
+      "event_id": "event_001",
+      "event_time_ms": 1794650399500,
+      "label": "drone",
+      "confidence": 0.93,
+      "battery": 85
+    },
+    {
+      "device_id": "node_02",
+      "timestamp_ms": 1794650400300,
+      "gps_time_ms": null,
+      "latitude": null,
+      "longitude": null,
+      "detected": false,
+      "event_id": null,
+      "event_time_ms": null,
+      "label": null,
+      "confidence": null,
+      "battery": 71
+    }
+  ]
+}

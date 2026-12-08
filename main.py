@@ -53,6 +53,7 @@ from services.dashboard_payloads import (
     serialize_track_for_dashboard,
 )
 from services.dashboard_v2_4 import render_dashboard_v2_4
+from services import gateway_dashboard
 from services.device_location_service import (
     DeviceLocationValidationError,
     location_map,
@@ -106,6 +107,7 @@ async def application_lifespan(application):
 
 
 app = FastAPI(lifespan=application_lifespan)
+app.include_router(gateway_dashboard.router)
 
 
 APP_ENV = os.getenv("APP_ENV", "").strip().lower()
@@ -12673,6 +12675,7 @@ def dashboard_v4_clean():
         <header>
             <div>
                 <h1>聲音偵測戰情室 V4.0</h1>
+                __GATEWAY_DASHBOARD_LINK__
                 <div class="subtitle">多節點聲音偵測、即時定位、遠端控制與事件追蹤</div>
             </div>
             <a class="link-button" href="/events/export.csv">匯出事件 CSV</a>
@@ -15699,7 +15702,11 @@ def dashboard_v4_clean():
         "__DASHBOARD_EVENT_ORDER_GUARD_ENABLED__",
         "true" if DASHBOARD_EVENT_ORDER_GUARD_ENABLED else "false",
     )
-    return HTMLResponse(content=html)
+    return HTMLResponse(content=html.replace(
+        "__GATEWAY_DASHBOARD_LINK__",
+        '<a href="/dashboard/gateway-test" style="color:var(--accent)">Gateway 測試回報</a>'
+        if gateway_dashboard.enabled() else "",
+    ))
 
 
 def dashboard_v2_4() -> HTMLResponse:
@@ -15710,8 +15717,16 @@ def dashboard_v2_4() -> HTMLResponse:
             simulation_enabled=DASHBOARD_SIMULATION_ENABLED,
             location_token_required=location_write_token_required(),
             demo_stable_mode=DEMO_STABLE_MODE,
+            gateway_dashboard_enabled=gateway_dashboard.enabled(),
         )
     )
+
+
+@app.get("/dashboard/gateway-test", response_class=HTMLResponse, include_in_schema=False)
+def dashboard_gateway_test():
+    if not gateway_dashboard.enabled():
+        raise HTTPException(status_code=404, detail="Gateway dashboard feed disabled")
+    return dashboard_v2_4()
 
 
 @app.get("/dashboard", response_class=HTMLResponse)

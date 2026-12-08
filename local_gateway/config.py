@@ -1,0 +1,102 @@
+import math
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from pydantic import TypeAdapter
+
+from .contracts import Identifier
+
+MOCK_URL = "http://127.0.0.1:8766/api/test-gateway"
+RENDER_TEST_URL = "https://sound-backend-staging.onrender.com/api/test-gateway"
+GATEWAY_URL = "http://127.0.0.1:8765/v1/reports"
+RELAY_URL = "http://127.0.0.1:8767/relay"
+
+
+def env_token(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value or any(not 33 <= ord(char) <= 126 for char in value):
+        raise ValueError(f"{name} must contain a nonempty printable ASCII token without spaces")
+    return value
+
+
+def env_seconds(name: str, default: float, *, minimum: float = 0.001) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        raise ValueError(f"{name} must be a number of seconds") from None
+    if not math.isfinite(value) or not minimum <= value <= 3600:
+        raise ValueError(f"{name} must be between {minimum} and 3600 seconds")
+    return value
+
+
+def loopback_url(value: str, path: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        raise ValueError(f"Expected an HTTP loopback URL for {path}") from None
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "::1"}
+        or parsed.path != path
+        or parsed.username is not None
+        or "?" in value
+        or "#" in value
+        or port is None
+    ):
+        raise ValueError(f"Expected an HTTP loopback URL with an explicit port for {path}")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    gateway_id: str
+    db_path: Path
+    receive_token: str = field(repr=False)
+    upload_token: str = field(repr=False)
+    backend_mode: str = "mock"
+    backend_url: str = MOCK_URL
+    batch_interval: float = 1.0
+    http_timeout: float = 5.0
+    retry_base: float = 1.0
+    retry_max: float = 60.0
+
+    def __post_init__(self):
+        if self.backend_mode == "mock":
+            loopback_url(self.backend_url, "/api/test-gateway")
+        elif self.backend_mode == "render-test":
+            if self.backend_url != RENDER_TEST_URL:
+                raise ValueError("render-test requires the staging HTTPS /api/test-gateway URL")
+        else:
+            raise ValueError("GATEWAY_BACKEND_MODE must be mock or render-test")
+        if self.retry_base > self.retry_max:
+            raise ValueError("GATEWAY_RETRY_BASE_SECONDS must be at most GATEWAY_RETRY_MAX_SECONDS")
+        if str(self.db_path) == ":memory:":
+            raise ValueError("GATEWAY_DB_PATH must reference a persistent SQLite file")
+
+    @classmethod
+    def from_env(cls):
+        mode = os.environ.get("GATEWAY_BACKEND_MODE", "mock")
+        default_url = RENDER_TEST_URL if mode == "render-test" else MOCK_URL
+
+        try:
+            gateway_id = TypeAdapter(Identifier).validate_python(
+                os.environ.get("GATEWAY_ID", "gateway-01")
+            )
+        except ValueError:
+            raise ValueError("GATEWAY_ID must be a nonblank string of at most 160 characters") from None
+
+        return cls(
+            gateway_id=gateway_id,
+            db_path=Path(os.environ.get("GATEWAY_DB_PATH", f".local-runtime/gateway-{mode}.db")),
+            receive_token=env_token("GATEWAY_RECEIVE_TOKEN"),
+            upload_token=env_token("GATEWAY_UPLOAD_TOKEN"),
+            backend_mode=mode,
+            backend_url=os.environ.get("GATEWAY_BACKEND_URL", default_url),
+            batch_interval=env_seconds("GATEWAY_BATCH_INTERVAL_SECONDS", 1.0),
+            http_timeout=env_seconds("GATEWAY_HTTP_TIMEOUT_SECONDS", 5.0),
+            retry_base=env_seconds("GATEWAY_RETRY_BASE_SECONDS", 1.0),
+            retry_max=env_seconds("GATEWAY_RETRY_MAX_SECONDS", 60.0),
+        )
