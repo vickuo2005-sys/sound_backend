@@ -121,3 +121,68 @@ def test_exporter_redacts_gps_before_transport_and_requires_exact_ack(setup):
             publish(client, DEFAULT_URL, setup["write"]["x-gateway-dashboard-write-token"], raw)
     with pytest.raises(ValueError):
         feed_url("https://sound-backend.onrender.com/events")
+
+
+def test_overview_requires_separate_feature_flag(setup, monkeypatch):
+    client = TestClient(main.app)
+    monkeypatch.setattr(main, "DASHBOARD_V2_ENABLED", True)
+    monkeypatch.delenv("GATEWAY_DASHBOARD_OVERVIEW_ENABLED", raising=False)
+    assert client.get("/api/gateway-dashboard/overview").status_code == 404
+    assert 'id="gatewayOverview"' not in client.get("/dashboard").text
+    assert client.get(URL, headers=setup["read"]).status_code == 200
+
+
+def test_public_overview_loads_without_token_and_allows_only_approved_fields(setup, monkeypatch):
+    client = TestClient(main.app)
+    monkeypatch.setenv("GATEWAY_DASHBOARD_OVERVIEW_ENABLED", "true")
+    monkeypatch.setattr(main, "DASHBOARD_V2_ENABLED", True)
+    html = client.get("/dashboard").text
+    assert 'id="gatewayOverview"' in html
+    assert 'id="gatewayOverview"' in html.split('id="overviewMapSlot"')[0]
+    assert client.get("/api/gateway-dashboard/overview").json() == {"nodes": [], "events": []}
+
+    payload = json.loads(EXAMPLE.read_text())
+    event, periodic = payload["reports"]
+    monkeypatch.setattr(gateway_dashboard, "utc_ms", lambda: periodic["timestamp_ms"] + 90_000)
+    assert post(client, setup["write"], payload).status_code == 200
+    summary = client.get("/api/gateway-dashboard/overview")
+    assert summary.status_code == 200
+    assert summary.headers["cache-control"] == "no-store"
+    assert summary.json() == {
+        "nodes": [
+            {"device_id": "node_02", "timestamp_ms": periodic["timestamp_ms"], "recent": True},
+            {"device_id": "node_01", "timestamp_ms": event["timestamp_ms"], "recent": False},
+        ],
+        "events": [
+            {
+                "device_id": "node_01",
+                "event_time_ms": event["event_time_ms"],
+                "label": "drone",
+                "confidence": 0.93,
+            },
+        ],
+    }
+    assert client.get(URL).status_code == 401
+
+
+def test_overview_deduplicates_node_across_gateways_and_limits_events(setup, monkeypatch):
+    client = TestClient(main.app)
+    monkeypatch.setenv("GATEWAY_DASHBOARD_OVERVIEW_ENABLED", "true")
+    payload = json.loads(EXAMPLE.read_text())
+    event = payload["reports"][0]
+    assert post(client, setup["write"], payload).status_code == 200
+    newer = [
+        event | {
+            "timestamp_ms": event["timestamp_ms"] + offset,
+            "event_time_ms": event["event_time_ms"] + offset,
+            "event_id": f"report-{offset}",
+        }
+        for offset in range(1, 8)
+    ]
+    assert post(client, setup["write"], payload | {"gateway_id": "second", "reports": newer}).status_code == 200
+    data = client.get("/api/gateway-dashboard/overview").json()
+    assert sorted(node["device_id"] for node in data["nodes"]) == ["node_01", "node_02"]
+    assert next(node for node in data["nodes"] if node["device_id"] == "node_01")["timestamp_ms"] == newer[-1]["timestamp_ms"]
+    assert [event["event_time_ms"] for event in data["events"]] == [
+        event["event_time_ms"] for event in reversed(newer[-5:])
+    ]

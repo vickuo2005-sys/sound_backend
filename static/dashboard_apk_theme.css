@@ -440,3 +440,31 @@ tbody tr:focus-visible { outline-offset: -3px; }
 #view-gateway-test #gatewayTestStatus { margin: 0; }
 #view-gateway-test #gatewayTestData .card { margin-block-start: 16px; }
 #view-gateway-test table { min-width: 500px; }
+
+.gateway-overview { min-width: 0; }
+.gateway-overview-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 12px 16px;
+}
+.gateway-overview-grid h3 { font-size: 14px; margin: 0 0 6px; }
+.gateway-overview-list { list-style: none; padding: 0; margin: 0; }
+.gateway-overview-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+}
+.gateway-overview-list li:last-child { border-bottom: 0; }
+.gateway-overview-list time { display: block; color: var(--text-secondary); }
+.gateway-overview-list strong, .gateway-overview-detail { overflow-wrap: anywhere; }
+.gateway-overview-detail { text-align: end; }
+.gateway-overview-detail[data-recent="true"] { color: var(--success, #7ddcc3); }
+.gateway-overview-detail[data-recent="false"] { color: var(--text-secondary); }
+@media (max-width: 760px) {
+    .gateway-overview-grid { grid-template-columns: minmax(0, 1fr); }
+}
