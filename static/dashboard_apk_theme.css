@@ -430,3 +430,13 @@ tbody tr:focus-visible { outline-offset: -3px; }
 .overview-empty { color:var(--text-secondary); font-size:14px; line-height:1.8; padding:12px 4px; }
 @media (max-width:1199px) { .overview-live-grid { grid-template-columns:1fr 1fr; } .overview-signal { grid-column:1 / -1; } }
 @media (max-width:760px) { .overview-live-grid { grid-template-columns:1fr; } }
+#view-gateway-test .gateway-test-form {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-block-end: 10px;
+}
+#view-gateway-test #gatewayTestStatus { margin: 0; }
+#view-gateway-test #gatewayTestData .card { margin-block-start: 16px; }
+#view-gateway-test table { min-width: 500px; }
