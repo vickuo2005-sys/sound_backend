@@ -15718,6 +15718,7 @@ def dashboard_v2_4() -> HTMLResponse:
             location_token_required=location_write_token_required(),
             demo_stable_mode=DEMO_STABLE_MODE,
             gateway_dashboard_enabled=gateway_dashboard.enabled(),
+            gateway_overview_enabled=gateway_dashboard.overview_enabled(),
         )
     )
 

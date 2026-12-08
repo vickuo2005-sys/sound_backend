@@ -36,3 +36,7 @@ python -m local_gateway.dashboard_feed --db 'C:\Users\vicku\.codex\worktrees\loc
 ## Render 上線前
 
 此分頁預設停用。先核對現有 Render 服務、工作區、正式來源分支、執行程序數及管理者批准，並審閱預覽。既有 `UPLOAD_TOKEN` 與 Dashboard 管理 Token 維持原用途。啟用需另外設定 `GATEWAY_DASHBOARD_ENABLED`、`GATEWAY_DASHBOARD_READ_TOKEN` 及 `GATEWAY_DASHBOARD_WRITE_TOKEN`。Windows 匯出程序的雲端目標是 `https://sound-backend.onrender.com/api/gateway-dashboard/reports`。正式上線與雲端匯入屬獨立步驟。
+
+## 監控總覽的公開摘要
+
+正式總覽以 `GATEWAY_DASHBOARD_OVERVIEW_ENABLED=true` 顯示 Gateway 區塊。公開端點 `/api/gateway-dashboard/overview` 只回傳節點 ID、最近回報時間與新鮮度，以及最新五筆偵測的節點 ID、事件時間、標籤與信心值。總覽每五秒讀取一次，節點超過 90 秒未有新回報時會顯示「等待新回報」。完整 Gateway 分頁繼續使用檢視 Token。

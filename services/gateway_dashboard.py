@@ -10,9 +10,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 
-from local_gateway.contracts import GatewayBatch, utc_ms
+from local_gateway.contracts import MAX_NODES, GatewayBatch, utc_ms
 
 FEED_PATH = "/api/gateway-dashboard/reports"
+OVERVIEW_PATH = "/api/gateway-dashboard/overview"
+OVERVIEW_EVENT_LIMIT = 5
+REPORT_FRESHNESS_MS = 90_000
 MAX_BATCHES = 32
 MAX_BODY_BYTES = 128 * 1024
 MAX_DISPLAYED_REPORTS = 100
@@ -35,6 +38,10 @@ def enabled() -> bool:
         and re.fullmatch(r"[!-~]{16,}", read) is not None
         and re.fullmatch(r"[!-~]{16,}", write) is not None
     )
+
+
+def overview_enabled() -> bool:
+    return enabled() and os.environ.get("GATEWAY_DASHBOARD_OVERVIEW_ENABLED", "").lower() == "true"
 
 
 async def authorize_read(
@@ -107,6 +114,38 @@ class RecentGatewayReports:
 
 
 feed = RecentGatewayReports()
+
+
+@router.get(OVERVIEW_PATH)
+def read_overview(response: Response) -> dict:
+    if not overview_enabled():
+        raise HTTPException(status_code=404, detail="Gateway overview disabled")
+    snapshot = feed.snapshot()
+    now = utc_ms()
+    nodes = {}
+    for report in snapshot["nodes"]:
+        device = report["device_id"]
+        if device in nodes:
+            continue
+        timestamp = report["timestamp_ms"]
+        nodes[device] = {
+            "device_id": device,
+            "timestamp_ms": timestamp,
+            "recent": -5_000 <= now - timestamp <= REPORT_FRESHNESS_MS,
+        }
+        if len(nodes) == MAX_NODES:
+            break
+    events = [
+        {
+            "device_id": event["device_id"],
+            "event_time_ms": event["event_time_ms"],
+            "label": event["label"],
+            "confidence": event["confidence"],
+        }
+        for event in snapshot["events"][:OVERVIEW_EVENT_LIMIT]
+    ]
+    response.headers["Cache-Control"] = "no-store"
+    return {"nodes": list(nodes.values()), "events": events}
 
 
 @router.get(FEED_PATH, dependencies=[Depends(authorize_read)])

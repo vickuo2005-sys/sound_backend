@@ -10,6 +10,8 @@ TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "templates" / "dashboard_v
 STATUS_SCRIPT_PATH = TEMPLATE_PATH.parents[1] / "static" / "dashboard_status.js"
 GATEWAY_PANEL_PATH = TEMPLATE_PATH.with_name("dashboard_gateway_preview.html")
 GATEWAY_SCRIPT_PATH = TEMPLATE_PATH.parents[1] / "static" / "dashboard_gateway_preview.js"
+GATEWAY_OVERVIEW_PATH = TEMPLATE_PATH.with_name("dashboard_gateway_overview.html")
+GATEWAY_OVERVIEW_SCRIPT = GATEWAY_SCRIPT_PATH.with_name("dashboard_gateway_overview.js")
 EVENT_CONTEXT_SCRIPT_PATH = TEMPLATE_PATH.parents[1] / "static" / "dashboard_event_context.js"
 AUDIO_EVIDENCE_SCRIPT_PATH = TEMPLATE_PATH.parents[1] / "static" / "dashboard_audio_evidence.js"
 LIVE_MAP_PATCH_PATH = TEMPLATE_PATH.parents[1] / "static" / "dashboard_live_map_patch.js"
@@ -33,6 +35,7 @@ def render_dashboard_v2_4(
     location_token_required: bool = True,
     demo_stable_mode: bool = False,
     gateway_dashboard_enabled: bool = False,
+    gateway_overview_enabled: bool = False,
 ) -> str:
     html = TEMPLATE_PATH.read_text(encoding="utf-8")
     if demo_stable_mode:
@@ -140,11 +143,17 @@ def render_dashboard_v2_4(
         gateway_panel = GATEWAY_PANEL_PATH.read_text(encoding="utf-8")
         gateway_script = "<script>" + GATEWAY_SCRIPT_PATH.read_text(encoding="utf-8") + "</script>"
 
+    gateway_overview = ""
+    if gateway_overview_enabled:
+        gateway_overview = GATEWAY_OVERVIEW_PATH.read_text(encoding="utf-8")
+        gateway_script += "<script>" + GATEWAY_OVERVIEW_SCRIPT.read_text(encoding="utf-8") + "</script>"
+
     return (
         html.replace("__MAPS_SCRIPT_TAG__", maps_script_tag)
         .replace("__GATEWAY_DASHBOARD_NAV__", gateway_nav)
         .replace("__GATEWAY_DASHBOARD_VIEW__", gateway_panel)
         .replace("__GATEWAY_DASHBOARD_SCRIPT__", gateway_script)
+        .replace("__GATEWAY_DASHBOARD_OVERVIEW__", gateway_overview)
         .replace("__DEMO_STABLE_STYLE__", demo_stable_style)
         .replace("__SIDEBAR_NOTE__", sidebar_note)
         .replace("__SYSTEM_DESCRIPTION__", system_description)
