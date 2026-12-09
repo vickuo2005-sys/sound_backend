@@ -4182,11 +4182,9 @@ def process_event_group_localization(
         max_sync_age_ms=TDOA_MAX_SYNC_AGE_SECONDS * 1000.0,
         min_correlation_score=GCC_MIN_CORRELATION_SCORE,
     )
-    latency_diagnostics.record(
-        "localization_compute",
-        (monotonic() - compute_started) * 1000.0,
-    )
-    gateway_latency.mark("localization_compute_ms", (monotonic() - compute_started) * 1000)
+    compute_ms = (monotonic() - compute_started) * 1000.0
+    latency_diagnostics.record("localization_compute", compute_ms)
+    gateway_latency.mark("localization_compute_ms", compute_ms)
     result["label"] = group.get("label") or group.get("group_label")
 
     save_started = monotonic()
