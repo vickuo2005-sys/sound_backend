@@ -122,7 +122,8 @@ class Store:
             if not rows:
                 return False, None
             now = utc_ms()
-            deadline = rows[0]["queued_at_ms"] + interval_ms
+            routine_deadline = rows[0]["queued_at_ms"] + interval_ms
+            deadline = routine_deadline
             prefix = []
             nodes = set()
             for row in rows:
@@ -134,6 +135,16 @@ class Store:
                 if event_coalesce_ms is not None and row["identity"].startswith("event:"):
                     deadline = min(deadline, row["queued_at_ms"] + event_coalesce_ms)
             full = len(rows) == MAX_REPORTS or len(prefix) < len(rows)
+            if not full and event_coalesce_ms and deadline < routine_deadline and now < routine_deadline:
+                # Grow the in-memory-free inbox batch while the persistent HTTP
+                # uploader is busy. A completed attempt wakes this builder again.
+                is_uploading = connection.execute(
+                    """SELECT 1 FROM outbox WHERE state='sending'
+                       OR (state='pending' AND available_at_ms <= ?) LIMIT 1""",
+                    (now,),
+                ).fetchone()
+                if is_uploading:
+                    deadline = routine_deadline
             if not full and now < deadline:
                 return False, deadline
 

@@ -70,7 +70,8 @@ async def build_loop(
 
 
 async def upload_loop(
-    store: Store, settings: Settings, client: httpx.AsyncClient, wakeup: asyncio.Event
+    store: Store, settings: Settings, client: httpx.AsyncClient,
+    wakeup: asyncio.Event, incoming: asyncio.Event,
 ) -> None:
     # A restarted process may reclaim an attempt after its total HTTP timeout and grace period.
     lease_ms = round((settings.http_timeout + 2) * 1000)
@@ -90,6 +91,8 @@ async def upload_loop(
                 http_status=result.http_status, latency_ms=latency, retry_ms=retry_ms,
                 cloud_storage_ms=result.cloud_storage_ms,
             )
+            if settings.event_coalesce_ms:
+                incoming.set()
         except sqlite3.Error:
             logger.warning("SQLite outbox operation failed. Retrying in one second.")
             await asyncio.sleep(1)
@@ -114,7 +117,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ) as client:
             app.state.workers = (
                 asyncio.create_task(build_loop(store, settings, app.state.incoming, outgoing)),
-                asyncio.create_task(upload_loop(store, settings, client, outgoing)),
+                asyncio.create_task(upload_loop(store, settings, client, outgoing, app.state.incoming)),
             )
             try:
                 yield
