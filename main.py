@@ -10053,6 +10053,7 @@ def process_gateway_report(job, cursor):
     region_track = None
     canonical_id = None
     metrics = {}
+    profile = gateway_latency.active_profile.get()
     is_alert = report.detected and is_alert_event_label(report.label)
     live_alert = (
         is_alert
@@ -10097,6 +10098,7 @@ def process_gateway_report(job, cursor):
                 already_fused = cursor.fetchone() is not None
             if not already_fused:
                 stage = monotonic()
+                sql_before = profile.get("sql_io_ms", 0) if profile is not None else 0
                 if initial["is_existing_event"]:
                     event_group = process_event_fusion_for_event(canonical_id)
                 else:
@@ -10105,26 +10107,34 @@ def process_gateway_report(job, cursor):
                     snapshot = {**initial["saved_event"], "device_event_time_ms": report.event_time_ms}
                     event_group = process_event_fusion_for_event(canonical_id, admitted_event=snapshot)
                 metrics["fusion_ms"] = (monotonic() - stage) * 1000
+                if profile is not None:
+                    metrics["fusion_sql_io_ms"] = profile.get("sql_io_ms", 0) - sql_before
                 if event_group is None:
                     raise RuntimeError("Missing fusion group for Gateway alert")
                 outcome = "fused_live" if live_alert else "fused_historical"
                 stage = monotonic()
+                sql_before = profile.get("sql_io_ms", 0) if profile is not None else 0
                 # The existing localization function retains its evidence-quality
                 # checks and region fallback. Save only one tracking measurement.
                 localization_package = process_event_group_localization(
                     event_group["id"], track_result=False, prepared_group=event_group,
                 )
                 metrics["localization_ms"] = (monotonic() - stage) * 1000
+                if profile is not None:
+                    metrics["localization_sql_io_ms"] = profile.get("sql_io_ms", 0) - sql_before
                 if localization_package is not None:
                     metrics["received_to_localization_ms"] = max(0, utc_wall_time_ms() - job.received_at_ms)
                 if live_alert:
                     stage = monotonic()
+                    sql_before = profile.get("sql_io_ms", 0) if profile is not None else 0
                     localization = (localization_package or {}).get("localization") or {}
                     if TRACKING_ENABLED and localization.get("status") == "SUCCESS":
                         region_track = process_tracking_for_localization(localization, return_unchanged=False)
                     else:
                         region_track = process_tracking_for_event_group_region(event_group, return_unchanged=False)
                     metrics["tracking_ms"] = (monotonic() - stage) * 1000
+                    if profile is not None:
+                        metrics["tracking_sql_io_ms"] = profile.get("sql_io_ms", 0) - sql_before
                 event_group = with_realtime_alert_timing(event_group)
                 cursor.execute(
                     '''
