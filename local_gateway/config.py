@@ -63,6 +63,7 @@ class Settings:
     http_timeout: float = 5.0
     retry_base: float = 1.0
     retry_max: float = 60.0
+    event_coalesce_ms: int | None = None
 
     def __post_init__(self):
         if self.backend_mode == "mock":
@@ -95,12 +96,16 @@ class Settings:
         except ValueError:
             raise ValueError("GATEWAY_ID must be a nonblank string of at most 160 characters") from None
 
+        coalesce = os.getenv("GATEWAY_EVENT_COALESCE_MS", "50" if mode == "render-ingest" else "")
+        if coalesce and (not coalesce.isascii() or not coalesce.isdecimal() or int(coalesce) > 1000):
+            raise ValueError("GATEWAY_EVENT_COALESCE_MS must be empty or an integer from 0 to 1000")
         return cls(
             gateway_id=gateway_id,
             db_path=Path(os.environ.get("GATEWAY_DB_PATH", f".local-runtime/gateway-{mode}.db")),
             receive_token=env_token("GATEWAY_RECEIVE_TOKEN"),
             upload_token=env_token("GATEWAY_UPLOAD_TOKEN"),
             backend_mode=mode,
+            event_coalesce_ms=int(coalesce) if coalesce else None,
             backend_url=os.environ.get("GATEWAY_BACKEND_URL", default_url),
             batch_interval=env_seconds("GATEWAY_BATCH_INTERVAL_SECONDS", 1.0),
             http_timeout=env_seconds("GATEWAY_HTTP_TIMEOUT_SECONDS", 5.0),

@@ -1,5 +1,7 @@
 import asyncio
 import os
+import logging
+from time import monotonic
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -38,6 +40,8 @@ def create_relay() -> FastAPI:
     target = loopback_url(os.environ.get("GATEWAY_RELAY_TARGET", GATEWAY_URL), "/v1/reports")
     token = env_token("GATEWAY_RECEIVE_TOKEN")
     timeout = env_seconds("GATEWAY_HTTP_TIMEOUT_SECONDS", 5.0)
+    diagnose = os.getenv("GATEWAY_LATENCY_DIAGNOSTICS", "").lower() == "true"
+    timing_logger = logging.getLogger("uvicorn.error").getChild("relay_latency")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -54,6 +58,7 @@ def create_relay() -> FastAPI:
 
     @app.post("/relay", response_model=NodeReport, status_code=201)
     async def relay(report: NodeReport, response: Response):
+        started = monotonic() if diagnose else None
         try:
             upstream = await asyncio.wait_for(
                 app.state.client.post(
@@ -64,6 +69,9 @@ def create_relay() -> FastAPI:
         except (httpx.RequestError, TimeoutError):
             raise HTTPException(status_code=503, detail="Gateway unavailable") from None
 
+        if started is not None:
+            timing_logger.info("BR forward event=%s device=%s timestamp_ms=%s gateway_rtt_ms=%.3f",
+                               report.event_id, report.device_id, report.timestamp_ms, (monotonic() - started) * 1000)
         statuses = {201: "accepted", 200: "duplicate"}
         try:
             expected = statuses.get(upstream.status_code)

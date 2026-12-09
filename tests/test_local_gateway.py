@@ -57,6 +57,20 @@ def packet(*reports):
     }
 
 
+def test_event_coalesce_advances_routine_batch_without_letting_retries_change_it(tmp_path, monkeypatch):
+    clock = iter([1000, 1010, 1050, 1060, 1060, 1061])
+    monkeypatch.setattr("local_gateway.store.utc_ms", lambda: next(clock))
+    store = Store(tmp_path / "timing.db")
+    store.initialize("gateway-01", "mock", "isolated")
+    assert store.receive(NodeReport.model_validate(periodic()))
+    assert store.receive(NodeReport.model_validate(event()))
+    assert store.build("gateway-01", 1000, 50) == (False, 1060)
+    assert store.build("gateway-01", 1000, 50) == (True, None)
+    claim, _ = store.claim(4000)
+    assert json.loads(claim.body) == packet(periodic(), event())
+    assert store.build("gateway-01", 1000, 50) == (False, None)
+
+
 def poll(read, ready, timeout=5):
     deadline = monotonic() + timeout
     result = read()

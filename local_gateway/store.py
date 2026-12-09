@@ -108,11 +108,13 @@ class Store:
             )
             return False
 
-    def build(self, gateway_id: str, interval_ms: int) -> tuple[bool, int | None]:
+    def build(
+        self, gateway_id: str, interval_ms: int, event_coalesce_ms: int | None = None,
+    ) -> tuple[bool, int | None]:
         with self.connect(write=True) as connection:
             rows = connection.execute(
                 """
-                SELECT id, device_id, body, queued_at_ms FROM inbox
+                SELECT id, device_id, body, queued_at_ms, identity FROM inbox
                 WHERE outbox_id IS NULL ORDER BY id LIMIT ?
                 """,
                 (MAX_REPORTS,),
@@ -121,20 +123,21 @@ class Store:
                 return False, None
             now = utc_ms()
             deadline = rows[0]["queued_at_ms"] + interval_ms
-            if len(rows) < MAX_REPORTS and now < deadline:
-                return False, deadline
-
-            ids = []
-            reports = []
+            prefix = []
             nodes = set()
             for row in rows:
                 device_id = row["device_id"]
                 if len(nodes) == MAX_NODES and device_id not in nodes:
                     break
-                ids.append(row["id"])
-                reports.append(NodeReport.model_validate_json(row["body"]))
+                prefix.append(row)
                 nodes.add(device_id)
+                if event_coalesce_ms is not None and row["identity"].startswith("event:"):
+                    deadline = min(deadline, row["queued_at_ms"] + event_coalesce_ms)
+            full = len(rows) == MAX_REPORTS or len(prefix) < len(rows)
+            if not full and now < deadline:
+                return False, deadline
 
+            reports = [NodeReport.model_validate_json(row["body"]) for row in prefix]
             body = GatewayBatch(
                 schema_version=SCHEMA_VERSION, gateway_id=gateway_id, reports=reports
             ).model_dump_json()
@@ -144,7 +147,7 @@ class Store:
             ).lastrowid
             connection.executemany(
                 "UPDATE inbox SET outbox_id = ? WHERE id = ?",
-                ((outbox_id, inbox_id) for inbox_id in ids),
+                ((outbox_id, row["id"]) for row in prefix),
             )
             return True, None
 

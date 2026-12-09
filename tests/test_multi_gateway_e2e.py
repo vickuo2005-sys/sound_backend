@@ -410,6 +410,20 @@ def test_failed_derived_write_rolls_back_and_retries_durable_report(lab):
     assert history["region_geojson"]["type"] == "Polygon" and history["is_live_alert"] is False
 
 
+def test_database_write_stall_never_yields_early_cloud_ack(lab):
+    lab.bring_up()
+    observed = report(1, "database-stall", utc_ms() - 900)
+    with closing(psycopg2.connect(lab.dsn)) as db, db, db.cursor() as cursor:
+        cursor.execute("LOCK TABLE gateway_cloud_batches IN ACCESS EXCLUSIVE MODE")
+        lab.push("A", observed)
+        lab.wait(lambda: lab.stats("A")["errors"] >= 1, "timeout while PostgreSQL is blocked")
+        assert lab.stats("A")["delivered_batches"] == 0
+        assert lab.stats("A")["pending_reports"] == 1
+    lab.processed(1)
+    lab.wait(lambda: lab.stats("A")["delivered_batches"] == 1, "durable ACK after PostgreSQL resumes")
+    assert lab.count("events") == lab.count("gateway_cloud_reports") == lab.count("gateway_cloud_batches") == 1
+
+
 def test_disabled_feature_keeps_existing_dashboard_and_api(lab):
     lab.cloud(enabled=False)
     assert lab.cloud_post(lab.batch("A", [report(1, "disabled", utc_ms())])).status_code == 404

@@ -55,6 +55,7 @@ from services.dashboard_payloads import (
 from services.dashboard_v2_4 import render_dashboard_v2_4
 from services import gateway_dashboard
 from local_gateway.contracts import batch_digest
+from services import gateway_latency
 from services.gateway_cloud import GatewayCloud, GatewayCloudStore, PostgresError, enabled as gateway_cloud_enabled, processing_connection
 from services.device_location_service import (
     DeviceLocationValidationError,
@@ -3535,6 +3536,12 @@ def delete_event_by_event_id(event_id: str) -> dict:
 
 
 def process_event_fusion_for_event(event_id: str) -> Optional[dict]:
+    def record_fusion_stage(name, elapsed):
+        latency_diagnostics.record(name, elapsed)
+        if name == "fusion_lock_wait":
+            gateway_latency.mark("fusion_advisory_lock_ms", elapsed)
+
+    recorder = record_fusion_stage if gateway_latency.active_profile.get() is not None else latency_diagnostics.record
     latency_diagnostics.set_trace_context("fusion_event_load")
     connection = None
     try:
@@ -3554,7 +3561,7 @@ def process_event_fusion_for_event(event_id: str) -> Optional[dict]:
                     event_record=event_record,
                     is_postgres=True,
                     window_seconds=EVENT_FUSION_WINDOW_SECONDS,
-                    latency_recorder=latency_diagnostics.record,
+                    latency_recorder=recorder,
                 )
 
         with get_sqlite_connection() as connection:
@@ -3563,7 +3570,7 @@ def process_event_fusion_for_event(event_id: str) -> Optional[dict]:
                 event_record=event_record,
                 is_postgres=False,
                 window_seconds=EVENT_FUSION_WINDOW_SECONDS,
-                latency_recorder=latency_diagnostics.record,
+                latency_recorder=recorder,
             )
     finally:
         if connection is not None:
@@ -3600,7 +3607,7 @@ def list_event_fusion_groups(
         )
 
 
-def get_event_fusion_group(group_id: str) -> Optional[dict]:
+def get_event_fusion_group(group_id: str, *, prepared_group=None) -> Optional[dict]:
     if use_postgres():
         connection = get_postgres_connection()
         try:
@@ -3609,6 +3616,7 @@ def get_event_fusion_group(group_id: str) -> Optional[dict]:
                     connection=connection,
                     group_id=group_id,
                     is_postgres=True,
+                    **({"prepared_group": prepared_group} if prepared_group is not None else {}),
                 )
         finally:
             connection.close()
@@ -4144,13 +4152,15 @@ def process_event_group_localization(
     *,
     post_ingest_reorder: bool = False,
     track_result: bool = True,
+    prepared_group=None,
 ) -> Optional[dict]:
     if not LOCALIZATION_ENABLED:
         return None
 
     pipeline_started = monotonic()
     group_load_started = monotonic()
-    group = get_event_fusion_group(group_id)
+    group = (get_event_fusion_group(group_id, prepared_group=prepared_group)
+             if prepared_group is not None else get_event_fusion_group(group_id))
     latency_diagnostics.record(
         "localization_group_load",
         (monotonic() - group_load_started) * 1000.0,
@@ -4175,6 +4185,7 @@ def process_event_group_localization(
         "localization_compute",
         (monotonic() - compute_started) * 1000.0,
     )
+    gateway_latency.mark("localization_compute_ms", (monotonic() - compute_started) * 1000)
     result["label"] = group.get("label") or group.get("group_label")
 
     save_started = monotonic()
@@ -4333,6 +4344,7 @@ def process_tracking_measurement(
     measurement: dict,
     *,
     close_stale: bool = True,
+    return_unchanged: bool = True,
 ) -> Optional[dict]:
     with tracking_update_lock:
         if close_stale:
@@ -4347,6 +4359,7 @@ def process_tracking_measurement(
             measurement.get("estimated_lng"),
         )
         if lat_lng is None:
+            gateway_latency.mark("tracking_decision", "invalid_coordinates")
             logger.warning("Tracking measurement rejected: invalid coordinates")
             return None
         measurement = {
@@ -4387,6 +4400,7 @@ def process_tracking_measurement(
                     else "late_measurement_discarded"
                 )
                 record_tracking_discard(metric)
+                gateway_latency.mark("tracking_decision", metric)
                 logger.info(
                     "Tracking measurement discarded track_id=%s reason=%s measurement_time_ms=%s last_time_ms=%s",
                     track.get("id"),
@@ -4405,6 +4419,8 @@ def process_tracking_measurement(
                         {**measurement, "tracking_discard_reason": metric},
                         state,
                     )
+                if not return_unchanged:
+                    return None
                 started = monotonic()
                 enriched_track = enrich_track_with_points(track)
                 latency_diagnostics.record(
@@ -4422,6 +4438,7 @@ def process_tracking_measurement(
         )
         if state.get("rejected_as_outlier"):
             record_tracking_discard("outlier_measurement_discarded")
+            gateway_latency.mark("tracking_decision", (state.get("state_json") or {}).get("reason") or "outlier")
             logger.warning(
                 "Tracking measurement rejected track_id=%s reason=%s innovation_m=%s",
                 track.get("id") if track else None,
@@ -4430,7 +4447,7 @@ def process_tracking_measurement(
             )
             if MOTION_FIELD_TELEMETRY_ENABLED and track is not None:
                 save_rejected_track_point(track, measurement, state)
-            if not track:
+            if not track or not return_unchanged:
                 return None
             started = monotonic()
             enriched_track = enrich_track_with_points(track)
@@ -4442,6 +4459,7 @@ def process_tracking_measurement(
         started = monotonic()
         latency_diagnostics.set_trace_context("tracking_save")
         saved_track = save_track_point(track, measurement, state)
+        gateway_latency.mark("tracking_decision", "saved")
         critical_mark("tracking_db_saved")
         latency_diagnostics.set_trace_context("tracking")
         latency_diagnostics.record(
@@ -4596,9 +4614,11 @@ def process_tracking_for_localization(
     localization: dict,
     *,
     post_ingest_reorder: bool = False,
+    return_unchanged: bool = True,
 ) -> Optional[dict]:
     status_value = str(localization.get("status") or "").upper()
     if status_value == "FALLBACK" and not TRACK_ALLOW_FALLBACK:
+        gateway_latency.mark("tracking_decision", "fallback_disabled")
         return None
     if status_value not in {"SUCCESS", "FALLBACK"}:
         return None
@@ -4625,7 +4645,7 @@ def process_tracking_for_localization(
     }
     if post_ingest_reorder:
         return process_post_ingest_tracking_measurement(measurement)
-    return process_tracking_measurement(measurement)
+    return process_tracking_measurement(measurement, return_unchanged=return_unchanged)
 
 
 def process_tracking_for_event_group_region(
@@ -4633,14 +4653,17 @@ def process_tracking_for_event_group_region(
     *,
     close_stale: bool = True,
     post_ingest_reorder: bool = False,
+    return_unchanged: bool = True,
 ) -> Optional[dict]:
     if not TRACKING_ENABLED:
+        gateway_latency.mark("tracking_decision", "tracking_disabled")
         return None
     label = str(event_group.get("label") or event_group.get("group_label") or "").lower()
     if not is_alert_event_label(label):
         return None
     region_type = str(event_group.get("region_type") or "").lower()
     if region_type in {"", "single_node", "unknown"}:
+        gateway_latency.mark("tracking_decision", "no_multi_node_region")
         return None
 
     lat = parse_float_value(
@@ -4660,6 +4683,7 @@ def process_tracking_for_event_group_region(
         event_group.get("reporting_node_count") or event_group.get("node_count")
     ) or 1
     if node_count < TRACK_MIN_REGION_NODES:
+        gateway_latency.mark("tracking_decision", "insufficient_nodes")
         return None
 
     event_time = (
@@ -4707,7 +4731,9 @@ def process_tracking_for_event_group_region(
     latency_diagnostics.set_trace_context("tracking_source_load")
     if post_ingest_reorder:
         return process_post_ingest_tracking_measurement(measurement)
-    return process_tracking_measurement(measurement, close_stale=close_stale)
+    return process_tracking_measurement(
+        measurement, close_stale=close_stale, return_unchanged=return_unchanged,
+    )
 
 
 def tracking_lat_lng(latitude: Any, longitude: Any) -> Optional[tuple[float, float]]:
@@ -9906,12 +9932,14 @@ async def _broadcast_event_post_ingest_result(result: dict) -> None:
     region_track = result.get("region_track")
     active_alert_track = result.get("active_alert_track")
     localization_package = result.get("localization_package")
+    gateway_timing = {"gateway_latency": result["gateway_latency"]} if result.get("gateway_latency") else {}
 
     if event_group:
         await safe_dashboard_broadcast(
             {
                 "type": "event_group",
                 "group": event_group,
+                **gateway_timing,
             },
             "event_group",
         )
@@ -9920,6 +9948,7 @@ async def _broadcast_event_post_ingest_result(result: dict) -> None:
             {
                 "type": "track_update",
                 "track": region_track,
+                **gateway_timing,
             },
             "region_track",
         )
@@ -9936,6 +9965,7 @@ async def _broadcast_event_post_ingest_result(result: dict) -> None:
             {
                 "type": "localization_result",
                 "localization": localization_package.get("localization"),
+                **gateway_timing,
             },
             "localization_result",
         )
@@ -10053,12 +10083,17 @@ def process_gateway_report(job, cursor):
         if is_alert:
             # Use the same advisory label lock as the ordinary fusion path, including
             # the existing-group check, so overlapping legacy and Gateway work agree.
-            fusion_lock_label(cursor, fusion_normalize_label(event.label), True)
-            cursor.execute(
-                "SELECT 1 FROM event_group_observations WHERE event_id=%s LIMIT 1",
-                (canonical_id,),
-            )
-            if not initial["is_existing_event"] or cursor.fetchone() is None:
+            already_fused = False
+            if initial["is_existing_event"]:
+                lock_started = monotonic()
+                fusion_lock_label(cursor, fusion_normalize_label(event.label), True)
+                gateway_latency.mark("legacy_fusion_lock_ms", (monotonic() - lock_started) * 1000)
+                cursor.execute(
+                    "SELECT 1 FROM event_group_observations WHERE event_id=%s LIMIT 1",
+                    (canonical_id,),
+                )
+                already_fused = cursor.fetchone() is not None
+            if not already_fused:
                 stage = monotonic()
                 event_group = process_event_fusion_for_event(canonical_id)
                 metrics["fusion_ms"] = (monotonic() - stage) * 1000
@@ -10068,7 +10103,9 @@ def process_gateway_report(job, cursor):
                 stage = monotonic()
                 # The existing localization function retains its evidence-quality
                 # checks and region fallback. Save only one tracking measurement.
-                localization_package = process_event_group_localization(event_group["id"], track_result=False)
+                localization_package = process_event_group_localization(
+                    event_group["id"], track_result=False, prepared_group=event_group,
+                )
                 metrics["localization_ms"] = (monotonic() - stage) * 1000
                 if localization_package is not None:
                     metrics["received_to_localization_ms"] = max(0, utc_wall_time_ms() - job.received_at_ms)
@@ -10076,9 +10113,9 @@ def process_gateway_report(job, cursor):
                     stage = monotonic()
                     localization = (localization_package or {}).get("localization") or {}
                     if TRACKING_ENABLED and localization.get("status") == "SUCCESS":
-                        region_track = process_tracking_for_localization(localization)
+                        region_track = process_tracking_for_localization(localization, return_unchanged=False)
                     else:
-                        region_track = process_tracking_for_event_group_region(event_group)
+                        region_track = process_tracking_for_event_group_region(event_group, return_unchanged=False)
                     metrics["tracking_ms"] = (monotonic() - stage) * 1000
                 event_group = with_realtime_alert_timing(event_group)
 
@@ -10089,6 +10126,7 @@ def process_gateway_report(job, cursor):
         "outcome": outcome, "canonical_event_id": canonical_id, "metrics": metrics,
         "device_row": device_row, "event_group": event_group, "localization_package": localization_package,
         "region_track": region_track,
+        "gateway_received_at_ms": job.received_at_ms,
         "saved_event": initial["saved_event"] if initial and not initial["is_existing_event"] and live_alert else None,
     }
 
@@ -10097,8 +10135,14 @@ async def broadcast_gateway_report(result):
     device = result["device_row"]
     if device:
         update_device_status_cache_row(device)
-        await broadcast_device_status_update(device)
+    if result.get("region_track"):
+        invalidate_tracks_cache()
+    if not dashboard_manager.active_connections:
+        return
     event = result["saved_event"]
+    group = result.get("event_group")
+    trace = {"event_id": result["canonical_event_id"], "cloud_received_at_ms": result["gateway_received_at_ms"]} \
+        if gateway_latency.enabled() else None
     if event:
         payload = serialize_event_for_dashboard({**event, **realtime_alert_timing(event)})
         await safe_dashboard_broadcast({
@@ -10106,12 +10150,15 @@ async def broadcast_gateway_report(result):
             "device": serialize_node_for_dashboard(device or {"device_id": event["device_id"]}),
             "device_id": event["device_id"], "label": event["label"],
             "timestamp": event["timestamp"], **realtime_alert_timing(event),
+            "gateway_group_id": group["id"] if group else None,
+            **({"gateway_latency": trace} if trace else {}),
         }, "gateway_event_trigger")
-    group = result.get("event_group")
+    if device:
+        await broadcast_device_status_update(device)
+    if trace:
+        result["gateway_latency"] = trace
     if group:
         await asyncio.to_thread(add_gateway_group_sources, [group])
-    if result.get("region_track"):
-        invalidate_tracks_cache()
     await broadcast_event_post_ingest_result(result)
 
 

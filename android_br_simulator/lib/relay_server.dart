@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 const relayNodeIds = {'node_01', 'node_02', 'node_03', 'node_04'};
+const _latencyDiagnostics = bool.fromEnvironment('GATEWAY_LATENCY_DIAGNOSTICS');
 const _bodyLimit = 16 * 1024;
 
 Uri gatewayEndpoint(String host, int port) {
@@ -125,6 +126,7 @@ class RelayServer {
       return;
     }
 
+    final requestClock = _latencyDiagnostics ? (Stopwatch()..start()) : null;
     final Uint8List body;
     final Object? report;
     final int receivedAt;
@@ -158,7 +160,9 @@ class RelayServer {
     onChange?.call();
 
     final forwardedAt = DateTime.now().millisecondsSinceEpoch;
+    final forwardStart = requestClock?.elapsedMicroseconds;
     final result = await _forward(body);
+    final forwardEnd = requestClock?.elapsedMicroseconds;
     if (result.code == 201 || result.code == 200) {
       _forwarded++;
     } else {
@@ -173,6 +177,10 @@ class RelayServer {
       'br_result_at_ms': DateTime.now().millisecondsSinceEpoch,
       'gateway_http_status': result.gatewayHttpStatus,
       'status': result.status,
+      if (forwardStart != null && forwardEnd != null) ...{
+        'br_read_validate_ms': forwardStart / 1000,
+        'br_gateway_ack_rtt_ms': (forwardEnd - forwardStart) / 1000,
+      },
     });
     onChange?.call();
     await _respond(request, result.code, result.status);

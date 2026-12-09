@@ -1,4 +1,6 @@
 import asyncio
+import os
+from time import monotonic
 import hmac
 import logging
 import sqlite3
@@ -54,7 +56,8 @@ async def build_loop(
         incoming.clear()
         try:
             built, deadline = await asyncio.to_thread(
-                store.build, settings.gateway_id, round(settings.batch_interval * 1000)
+                store.build, settings.gateway_id, round(settings.batch_interval * 1000),
+                settings.event_coalesce_ms,
             )
         except sqlite3.Error:
             logger.warning("SQLite batch build failed. Retrying in one second.")
@@ -96,6 +99,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     store = Store(settings.db_path)
     authorized = Depends(require_token(settings.receive_token, "x-gateway-token"))
+    diagnose = os.getenv("GATEWAY_LATENCY_DIAGNOSTICS", "").lower() == "true"
+    timing_logger = logging.getLogger("uvicorn.error").getChild("gateway_latency")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -123,10 +128,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/reports", status_code=201, dependencies=[authorized])
     async def receive(report: NodeReport, response: Response):
+        started = monotonic() if diagnose else None
         try:
             inserted = await asyncio.to_thread(store.receive, report)
         except sqlite3.Error:
             raise HTTPException(status_code=503, detail="Local storage unavailable") from None
+        if started is not None:
+            timing_logger.info("Gateway persist event=%s device=%s timestamp_ms=%s sqlite_ack_ms=%.3f",
+                               report.event_id, report.device_id, report.timestamp_ms, (monotonic() - started) * 1000)
         if inserted:
             app.state.incoming.set()
             return {"status": "accepted"}

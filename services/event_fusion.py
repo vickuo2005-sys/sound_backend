@@ -1674,25 +1674,30 @@ def get_event_group_detail(
     connection: Any,
     group_id: str,
     is_postgres: bool,
+    *,
+    prepared_group: Optional[dict] = None,
 ) -> Optional[dict]:
     with open_cursor(connection) as cursor:
-        execute(
-            cursor,
-            is_postgres,
-            """
-            SELECT *
-            FROM event_groups
-            WHERE id = %s
-              AND COALESCE(group_kind, 'target_estimate') = %s
-            LIMIT 1
-            """,
-            (group_id, FUSION_KIND),
-        )
-        group = fetchone_dict(cursor)
-        if not group:
-            return None
+        if prepared_group is not None:
+            payload = dict(prepared_group)
+        else:
+            execute(
+                cursor,
+                is_postgres,
+                """
+                SELECT *
+                FROM event_groups
+                WHERE id = %s
+                  AND COALESCE(group_kind, 'target_estimate') = %s
+                LIMIT 1
+                """,
+                (group_id, FUSION_KIND),
+            )
+            group = fetchone_dict(cursor)
+            if not group:
+                return None
 
-        payload = group_payload(cursor, group, is_postgres)
+            payload = group_payload(cursor, group, is_postgres)
         execute(
             cursor,
             is_postgres,

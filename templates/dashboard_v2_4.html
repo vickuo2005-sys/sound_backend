@@ -1238,7 +1238,7 @@
             }
             return event;
         }
-        function upsertEvent(event) {
+        function upsertEvent(event, advanceDetection = true) {
             if (!event?.event_id) return;
             const normalized = normalizeEvent(event);
             // Journal only fields received while the snapshot is in flight. Replaying
@@ -1253,7 +1253,7 @@
             state.events.sort((a, b) => eventTime(b) - eventTime(a));
             state.events = state.events.slice(0, 200);
             const order = eventTime(normalized);
-            if (order >= state.latestDetectionOrder) {
+            if (advanceDetection && order >= state.latestDetectionOrder) {
                 state.latestDetectionOrder = order;
             }
         }
@@ -1661,7 +1661,9 @@
             badge.className = `badge ${recent ? (target ? 'target' : 'live') : 'legacy'}`;
             badge.textContent = recent ? '最近 1 分鐘' : '歷史紀錄';
             const score = modelScore(event);
-            const detectionEyebrow = recent ? '近期收到的偵測' : '最後一次收到的紀錄・非目前偵測';
+            const estimate = event.gateway_group_id ? state.groups.get(event.gateway_group_id) : null;
+            const preliminary = event.gateway_group_id && (!estimate || estimate.reporting_node_count < 2);
+            const detectionEyebrow = recent ? (preliminary ? '初步偵測・等待其他節點回報' : '近期收到的偵測') : '最後一次收到的紀錄・非目前偵測';
             body.innerHTML = `<div class="detection-layout">
                 <div class="detection-icon" aria-hidden="true">${classIcon(event)}</div>
                 <div><div class="eyebrow">${safe(detectionEyebrow)}</div><h2 class="detection-name">${safe(classLabel(event))}</h2><div class="detection-zh">${safe(classNameZh(event))}</div>
@@ -2792,13 +2794,38 @@
             if(samples.length>256) samples.splice(0,samples.length-256);
         }
 
+        const gatewayAlertGroups = new Map();
+        function recordGatewayFrame(data, received) {
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                const entries = window.gatewayBrowserLatency ||= [];
+                entries.push({
+                    ...data.gateway_latency,
+                    type: data.type,
+                    socket_to_frame_ms: performance.now() - received
+                });
+                if (entries.length > 256) entries.shift();
+            }));
+        }
+
         function handleWebSocketMessage(data) {
             if (!data || typeof data !== 'object') return;
+            if (data.gateway_latency) recordGatewayFrame(data, performance.now());
             if (data.type === 'event_trigger') {
                 const event = normalizeEvent({...data, ...(data.event || {}), classification:data.event?.classification || data.classification, event_id:data.event_id || data.event?.event_id});
-                upsertEvent(event);
+                const groupId = data.gateway_group_id;
+                const now = performance.now();
+                const refinement = Boolean(groupId && gatewayAlertGroups.has(groupId)
+                    && now - gatewayAlertGroups.get(groupId) < 60000);
+                if (groupId) {
+                    event.gateway_group_id = groupId;
+                    gatewayAlertGroups.set(groupId, now);
+                    if (gatewayAlertGroups.size > 256) gatewayAlertGroups.delete(gatewayAlertGroups.keys().next().value);
+                }
+                upsertEvent(event, !refinement);
                 upsertDevice({...data, ...(data.device || {}), device_id:data.device_id || data.device?.device_id, last_event_id:event.event_id, last_event_at:event.timestamp || event.created_at, status:'event'});
-                state.lastUpdate = new Date(); renderAll();
+                state.lastUpdate = new Date();
+                if (refinement) { renderOverview(); renderEventsView(); }
+                else renderAll();
             } else if (['location_update','node_connected','node_heartbeat','node_live_update','node_disconnected','device_location_updated'].includes(data.type)) {
                 const node = data.node || data.device || data;
                 if (data.type === 'device_location_updated' && data.device === null) updateFixedLocationCache(null, data.device_id);
@@ -2812,6 +2839,7 @@
             } else if (data.type === 'event_group') {
                 const groupReceivedAt=state.runtime?.critical_path_diagnostics_enabled === true?performance.now():null;
                 const group = data.group || data; const id = groupId(group); if (id) state.groups.set(id, group); state.lastUpdate = new Date(); renderOverview(); renderTracksView(); renderMap();
+                if (id && id === latestDetection()?.gateway_group_id) renderLiveDetection();
                 if(groupReceivedAt!==null) recordGroupMapTiming(data,groupReceivedAt,performance.now());
                 renderCommandBar();
             } else if (data.type === 'track_update') {

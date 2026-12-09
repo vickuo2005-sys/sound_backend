@@ -15,13 +15,15 @@ from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 from psycopg2 import Error as PostgresError
-from psycopg2.extras import Json
+from psycopg2.extras import Json, execute_values
 
 from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, GatewayBatch, NodeReport, batch_digest, utc_ms
 
+from services import gateway_latency
+
 BATCH_PATH = CLOUD_BATCH_PATH
 MAX_BODY_BYTES = 128 * 1024
-logger = logging.getLogger(__name__)
+logger = logging.getLogger('uvicorn.error').getChild('gateway_cloud')
 _processing_db = ContextVar("gateway_cloud_processing_db", default=None)
 
 
@@ -32,7 +34,7 @@ class BorrowedTransaction:
         self.db = db
 
     def cursor(self, *args, **kwargs):
-        return self.db.cursor(*args, **kwargs)
+        return gateway_latency.instrument(self.db.cursor(*args, **kwargs))
 
     def __enter__(self):
         return self
@@ -104,19 +106,25 @@ class Job:
     report: NodeReport
     received_at_ms: int
     attempts: int
+    timing: dict | None = None
 
 
 class GatewayCloudStore:
     def __init__(self, connect):
         self.connect = connect
 
-    def admit(self, batch: GatewayBatch) -> dict:
+    def admit(self, batch: GatewayBatch, validation_ms: float | None = None) -> dict:
         started = monotonic()
+        profile = {} if validation_ms is not None else None
+        with gateway_latency.measure(profile):
+            return self._admit(batch, started, profile, validation_ms)
+
+    def _admit(self, batch, started, profile, validation_ms):
         received = utc_ms()
         digest = batch_digest(batch.model_dump_json())
         gateway = batch.gateway_id
         count = len(batch.reports)
-        with closing(self.connect()) as db, db, db.cursor() as cursor:
+        with closing(self.connect()) as db, db, gateway_latency.instrument(db.cursor()) as cursor:
             cursor.execute(
                 """
                 INSERT INTO gateway_cloud_gateways VALUES (%s, %s, %s)
@@ -137,9 +145,10 @@ class GatewayCloudStore:
             repeated = cursor.fetchone() is None
             accepted = 0
             if not repeated:
-                # Stable lock order for overlapping devices and report identities across Gateways.
-                for report in sorted(batch.reports, key=lambda item: (item.device_id, report_key(item))):
-                    accepted += self._store_report(cursor, gateway, report, received)
+                accepted = self._store_reports(
+                    cursor, gateway, batch.reports, received,
+                    {"boot": gateway_latency.BOOT, "received_mono": started} if profile is not None else None,
+                )
                 cursor.execute(
                     """
                     UPDATE gateway_cloud_batches SET accepted_reports=%s, ingest_ms=%s
@@ -148,109 +157,153 @@ class GatewayCloudStore:
                     (accepted, (monotonic() - started) * 1000, gateway, digest),
                 )
 
+            before_commit = monotonic()
         # The connection context commits above. Its failure prevents a success ACK.
-        return {
+        result = {
             "status": "ok", "message": CLOUD_ACK_MESSAGE, "gateway_id": gateway,
             "digest": digest, "report_count": count, "accepted_reports": accepted,
             "duplicate": repeated, "received_at_ms": received,
             "storage_ms": (monotonic() - started) * 1000,
         }
 
-    def _store_report(self, cursor, gateway: str, report: NodeReport, received: int) -> bool:
-        device = report.device_id
-        key = report_key(report)
-        sort_time = report.event_time_ms if report.detected else report.timestamp_ms
-        cursor.execute(
+        if profile is not None:
+            gateway_latency.note_commit(started)
+            result["diagnostics"] = {**profile, "api_validation_ms": validation_ms,
+                                     "commit_ms": (monotonic() - before_commit) * 1000}
+            logger.info("Gateway admission reports=%d sql_calls=%d sql_io_ms=%.3f commit_ms=%.3f validation_ms=%.3f",
+                        count, profile["sql_calls"], profile["sql_io_ms"], result["diagnostics"]["commit_ms"],
+                        validation_ms)
+        return result
+
+    def _store_reports(self, cursor, gateway: str, reports: list[NodeReport], received: int, timing) -> int:
+        unique = {}
+        latest_routes = {}
+        for report in reports:
+            unique.setdefault((report.device_id, report_key(report)), report)
+            latest_routes[report.device_id] = max(latest_routes.get(report.device_id, 0), report.timestamp_ms)
+        ordered = sorted(unique.items())
+        inserted = execute_values(
+            cursor,
             """
             INSERT INTO gateway_cloud_reports
-                (device_id, report_key, first_gateway_id, payload, received_at_ms, sort_time_ms,
-                 next_attempt_at_ms)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (device_id, report_key) DO NOTHING RETURNING id
+                (device_id, report_key, first_gateway_id, payload, received_at_ms, sort_time_ms, next_attempt_at_ms, metrics)
+            VALUES %s ON CONFLICT (device_id, report_key) DO NOTHING
+            RETURNING device_id, report_key, id
             """,
-            (device, key, gateway, Json(report.model_dump(mode="json")), received, sort_time, received),
+            [(device, key, gateway, Json(report.model_dump(mode="json")), received,
+              report.event_time_ms if report.detected else report.timestamp_ms, received,
+              Json(timing) if timing is not None else None)
+             for (device, key), report in ordered],
+            fetch=True,
         )
-        row = cursor.fetchone()
-        inserted = row is not None
-        if row is None:
-            cursor.execute(
-                "SELECT id FROM gateway_cloud_reports WHERE device_id=%s AND report_key=%s",
-                (device, key),
-            )
-            row = cursor.fetchone()
-        report_id = row["id"]
-        cursor.execute(
+        # A separate statement takes a fresh snapshot for concurrent inserts that won the conflict.
+        execute_values(
+            cursor,
             """
-            INSERT INTO gateway_cloud_report_sources VALUES (%s, %s, %s)
-            ON CONFLICT DO NOTHING
+            INSERT INTO gateway_cloud_report_sources
+            SELECT r.id, v.gateway_id, v.received FROM (VALUES %s) v(device_id, report_key, gateway_id, received)
+            JOIN gateway_cloud_reports r USING (device_id, report_key)
+            ORDER BY r.id ON CONFLICT DO NOTHING
             """,
-            (report_id, gateway, received),
+            [(device, key, gateway, received) for (device, key), _ in ordered],
         )
-        cursor.execute(
+        execute_values(
+            cursor,
             """
-            INSERT INTO gateway_cloud_node_routes VALUES (%s, %s, %s, %s)
+            INSERT INTO gateway_cloud_node_routes VALUES %s
             ON CONFLICT (gateway_id, device_id) DO UPDATE SET
                 timestamp_ms=GREATEST(gateway_cloud_node_routes.timestamp_ms, EXCLUDED.timestamp_ms),
                 last_received_at_ms=GREATEST(gateway_cloud_node_routes.last_received_at_ms, EXCLUDED.last_received_at_ms)
             """,
-            (gateway, device, report.timestamp_ms, received),
+            [(gateway, device, stamp, received) for device, stamp in sorted(latest_routes.items())],
         )
-        if inserted:
-            cursor.execute(
+        newest = {}
+        for row in inserted:
+            device = row["device_id"]
+            stamp = unique[device, row["report_key"]].timestamp_ms
+            newest[device] = max(newest.get(device, (0, 0)), (stamp, row["id"]))
+        if newest:
+            execute_values(
+                cursor,
                 """
-                INSERT INTO gateway_cloud_nodes VALUES (%s, %s, %s, %s)
-                ON CONFLICT (device_id) DO UPDATE SET
-                    gateway_id=EXCLUDED.gateway_id, report_id=EXCLUDED.report_id,
-                    timestamp_ms=EXCLUDED.timestamp_ms
+                INSERT INTO gateway_cloud_nodes VALUES %s
+                ON CONFLICT (device_id) DO UPDATE SET gateway_id=EXCLUDED.gateway_id,
+                    report_id=EXCLUDED.report_id, timestamp_ms=EXCLUDED.timestamp_ms
                 WHERE (EXCLUDED.timestamp_ms, EXCLUDED.report_id) >
                       (gateway_cloud_nodes.timestamp_ms, gateway_cloud_nodes.report_id)
                 """,
-                (device, gateway, report_id, report.timestamp_ms),
+                [(device, gateway, row_id, stamp) for device, (stamp, row_id) in sorted(newest.items())],
             )
-        return inserted
+        return len(inserted)
 
-    def process_next(self, process):
-        """Commit the job and the existing event/fusion/track writes together."""
+    def process_ready(self, process, chunk_size: int):
+        """Preserve event order and isolate each job with a savepoint inside a bounded commit."""
+        results = []
         with closing(self.connect()) as db, db, db.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id, payload, received_at_ms, attempts FROM gateway_cloud_reports
+                SELECT id, payload, received_at_ms, attempts, metrics FROM gateway_cloud_reports
                 WHERE processed_at_ms IS NULL AND next_attempt_at_ms <= %s
-                ORDER BY sort_time_ms, id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED
+                ORDER BY sort_time_ms, id LIMIT %s FOR NO KEY UPDATE SKIP LOCKED
                 """,
-                (utc_ms(),),
+                (utc_ms(), chunk_size),
             )
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            job = Job(row["id"], NodeReport.model_validate(row["payload"]), row["received_at_ms"], row["attempts"])
-            cursor.execute("SAVEPOINT gateway_job")
-            try:
-                with bind_processing_connection(db):
-                    result = process(job, cursor)
-                cursor.execute(
-                    """
-                    UPDATE gateway_cloud_reports SET processed_at_ms=%s, canonical_event_id=%s,
-                        processing_result=%s, metrics=%s, last_error=NULL
-                    WHERE id=%s
-                    """,
-                    (utc_ms(), result.get("canonical_event_id"), result["outcome"],
-                     Json(result["metrics"]), job.id),
-                )
-                cursor.execute("RELEASE SAVEPOINT gateway_job")
-                return result
-            except Exception as error:
-                cursor.execute("ROLLBACK TO SAVEPOINT gateway_job")
-                delay_ms = min(60_000, 1000 * 2 ** min(job.attempts, 6))
-                cursor.execute(
-                    """
-                    UPDATE gateway_cloud_reports SET attempts=attempts+1, next_attempt_at_ms=%s,
-                        last_error=%s WHERE id=%s
-                    """,
-                    (utc_ms() + delay_ms, type(error).__name__, job.id),
-                )
-                logger.warning("Gateway report %s will retry after %s", job.id, type(error).__name__)
-                return {"retry": True}
+            rows = cursor.fetchall()
+            deadline = monotonic() + 0.025
+            for row in rows:
+                result = self._process_job(db, cursor, process, row)
+                if not result.get("retry"):
+                    results.append(result)
+                if monotonic() >= deadline:
+                    break
+        return results, bool(rows)
+
+    def _process_job(self, db, cursor, process, row):
+        timing = row["metrics"] or {}
+        job = Job(row["id"], NodeReport.model_validate(row["payload"]), row["received_at_ms"], row["attempts"], timing)
+        profile = None
+        if gateway_latency.enabled():
+            profile = {"cloud_receive_to_worker_ms": max(0, utc_ms() - job.received_at_ms),
+                       "queue_clock": "backend_wall_clock",
+                       "intentional_fusion_wait_ms": 0}
+            if timing.get("boot") == gateway_latency.BOOT:
+                worker_start = monotonic()
+                receipt = timing["received_mono"]
+                profile.update(cloud_receive_to_worker_ms=(worker_start - receipt) * 1000,
+                               queue_clock="process_monotonic")
+                admitted_at = gateway_latency.committed_at(receipt)
+                if admitted_at is not None:
+                    profile["post_ingest_wait_ms"] = max(0, (worker_start - admitted_at) * 1000)
+            cursor = gateway_latency.TimedCursor(cursor, profile)
+        cursor.execute("SAVEPOINT gateway_job")
+        try:
+            with bind_processing_connection(db), gateway_latency.measure(profile):
+                result = process(job, cursor)
+            if profile is not None:
+                result["metrics"].update(profile)
+            cursor.execute(
+                """
+                UPDATE gateway_cloud_reports SET processed_at_ms=%s, canonical_event_id=%s,
+                    processing_result=%s, metrics=%s, last_error=NULL
+                WHERE id=%s
+                """,
+                (utc_ms(), result.get("canonical_event_id"), result["outcome"],
+                 Json(result["metrics"]), job.id),
+            )
+            cursor.execute("RELEASE SAVEPOINT gateway_job")
+            return result
+        except Exception as error:
+            cursor.execute("ROLLBACK TO SAVEPOINT gateway_job")
+            delay_ms = min(60_000, 1000 * 2 ** min(job.attempts, 6))
+            cursor.execute(
+                """
+                UPDATE gateway_cloud_reports SET attempts=attempts+1, next_attempt_at_ms=%s,
+                    last_error=%s WHERE id=%s
+                """,
+                (utc_ms() + delay_ms, type(error).__name__, job.id),
+            )
+            logger.warning("Gateway report %s will retry after %s", job.id, type(error).__name__)
+            return {"retry": True}
 
     def status(self) -> list[dict]:
         with closing(self.connect()) as db, db, db.cursor() as cursor:
@@ -329,6 +382,7 @@ class GatewayCloud:
         self, request: Request, response: Response,
         token: Annotated[str | None, Header(alias="x-upload-token")] = None,
     ) -> dict:
+        started = monotonic()
         identity = authenticate(token)
         body = bytearray()
         async for chunk in request.stream():
@@ -348,7 +402,8 @@ class GatewayCloud:
         if batch.gateway_id != identity:
             raise HTTPException(403, "Gateway identity mismatch")
         try:
-            result = await asyncio.to_thread(self.store.admit, batch)
+            validation_ms = (monotonic() - started) * 1000 if gateway_latency.enabled() else None
+            result = await asyncio.to_thread(self.store.admit, batch, validation_ms)
         except PostgresError:
             logger.warning("Gateway admission database error")
             raise HTTPException(503, "Gateway storage unavailable") from None
@@ -378,21 +433,43 @@ class GatewayCloud:
         except PostgresError:
             raise HTTPException(503, "Gateway storage unavailable") from None
 
-    def process_next(self):
+    def process_ready(self):
         with self.processing_lock:
-            return self.store.process_next(self.process)
+            return self.store.process_ready(self.process, self.chunk_size)
+
+    async def publish(self, queue):
+        while True:
+            result = await queue.get()
+            started = monotonic()
+            try:
+                await self.broadcast(result)
+            except Exception:
+                logger.exception("Gateway notification failed; durable result remains available")
+            if gateway_latency.enabled():
+                logger.info("Gateway notification event=%s queue_ms=%.2f publish_ms=%.2f",
+                            result.get("canonical_event_id"), (started - result["publish_queued"]) * 1000,
+                            (monotonic() - started) * 1000)
 
     async def run(self):
+        try:
+            self.chunk_size = max(1, min(8, int(os.getenv("GATEWAY_CLOUD_WORK_CHUNK", "4"))))
+        except ValueError:
+            self.chunk_size = 4
         self.wakeup = asyncio.Event()
+        # Ordered, bounded notifications run after commit without serializing the database
+        # worker on websocket I/O. A reconnect still uses the durable REST snapshot.
+        queue = asyncio.Queue(maxsize=64)
+        publisher = asyncio.create_task(self.publish(queue))
         try:
             while True:
                 self.wakeup.clear()
                 if not self.paused():
                     try:
-                        result = await asyncio.to_thread(self.process_next)
-                        if result is not None:
-                            if not result.get("retry"):
-                                await self.broadcast(result)
+                        results, had_jobs = await asyncio.to_thread(self.process_ready)
+                        for result in results:
+                            result["publish_queued"] = monotonic()
+                            await queue.put(result)
+                        if had_jobs:
                             continue
                     except (PostgresError, HTTPException):
                         logger.warning("Gateway worker database temporarily unavailable")
@@ -402,3 +479,5 @@ class GatewayCloud:
                     pass
         finally:
             self.wakeup = None
+            publisher.cancel()
+            await asyncio.gather(publisher, return_exceptions=True)
