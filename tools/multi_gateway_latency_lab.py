@@ -77,10 +77,15 @@ BROWSER_PROBE = """
     const WS = window.WebSocket;
     window.latencyFrames = [];
     window.latencySocketReady = false;
+    window.latencySocketOpens = 0;
     window.WebSocket = class extends WS {
         constructor(...args) {
             super(...args);
-            this.addEventListener('open', () => window.latencySocketReady = true);
+            this.addEventListener('open', () => {
+                window.latencySocketReady = true;
+                window.latencySocketOpens += 1;
+            });
+            this.addEventListener('close', () => window.latencySocketReady = false);
             this.addEventListener('message', message => {
                 const packet = JSON.parse(message.data);
                 if (!['event_trigger', 'event_group', 'localization_result', 'track_update'].includes(packet.type)) return;
@@ -186,7 +191,7 @@ def make_report(node, scenario, index, anchor, expected):
     return payload
 
 
-def capture_results(lab, expected, sent_on, browser, scenario, started, node_to_gateway):
+def capture_results(lab, expected, sent_on, browser, scenario, elapsed, node_to_gateway):
     counts = {table: lab.count(table) for table in ("events", "event_groups", "target_track_points", "localization_results")}
     rows = e2e.run_sql(lab.dsn, """
         SELECT r.canonical_event_id, r.received_at_ms, r.processed_at_ms, r.metrics, o.group_id::text, r.payload
@@ -282,6 +287,7 @@ def capture_results(lab, expected, sent_on, browser, scenario, started, node_to_
         evidence["browser_group_frames"] = len(seen["final"])
         evidence["dashboard_event_in_dom"] = any(sample.get("rendered_event") in by_event for sample in frames)
         evidence["browser_socket_open"] = bool(browser.js("window.latencySocketReady"))
+        evidence["browser_socket_open_count"] = browser.js("window.latencySocketOpens")
 
     for members in event_groups.values():
         if len(members) == expected:
@@ -290,7 +296,6 @@ def capture_results(lab, expected, sent_on, browser, scenario, started, node_to_
             metrics["cloud_first_receipt_to_full_region_localization_ms"].append(
                 max(0, last_receipt + data["received_to_localization_ms"] - receipt)
             )
-    elapsed = monotonic() - started
     assert evidence["missing_events"] == 0 and evidence["duplicate_events"] == 0, evidence
     return {
         **evidence, "batches": storage_counts, "elapsed_s": round(elapsed, 3),
@@ -314,6 +319,11 @@ def run_case(workspace, ref, args, name, lanes, policy, burst=False):
             lab.gateway(lane)
             lab.relay(lane)
         browser = Browser(stack, args.browser, directory, lab.url("cloud")) if args.browser else None
+        if args.soak_seconds:
+            if browser is None:
+                raise ValueError("WebSocket soak requires --browser")
+            sleep(args.soak_seconds)
+            assert browser.js("window.latencySocketOpens === 1 && window.latencySocketReady"), "WebSocket disconnected during idle soak"
         anchor = milliseconds() - args.episodes * 55_000 - 1000
         sent_on = {}
         rtts = []
@@ -336,12 +346,14 @@ def run_case(workspace, ref, args, name, lanes, policy, burst=False):
                 else:
                     for future in futures:
                         future.result()
+                    if args.suite == "paced":
+                        sleep(.25)
             for future in all_work:
                 future.result()
 
         lab.processed(args.episodes * lanes * 2)
         lab.wait(lambda: all(lab.stats(key)["pending_reports"] == 0 for key in lab.lanes), "all Gateway ACKs")
-        results = capture_results(lab, expected, sent_on, browser, name, start, rtts)
+        results = capture_results(lab, expected, sent_on, browser, name, monotonic() - start, rtts)
         return {"lanes": lanes, "policy": policy, "burst": burst, **results}
 
 
@@ -353,7 +365,8 @@ def main():
     parser.add_argument("--browser")
     parser.add_argument("--episodes", type=int, default=50)
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--suite", choices=("topology", "batch", "quick"), default="topology")
+    parser.add_argument("--suite", choices=("topology", "batch", "quick", "paced"), default="topology")
+    parser.add_argument("--soak-seconds", type=int, default=0)
     args = parser.parse_args()
     if not e2e.LAB_DSN:
         parser.error("Set MULTI_GATEWAY_TEST_PG_DSN to the isolated local database first")
@@ -368,10 +381,11 @@ def main():
                      ("four", 4, "short", False), ("burst", 4, "short", True)],
         "batch": [(policy, 2, policy, False) for policy in PROFILES],
         "quick": [("two", 2, "short", False)],
+        "paced": [("paced", 2, "short", False)],
     }[args.suite]
     checkout = args.checkout.resolve(strict=True)
     revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
-    output = {"checkout_commit": revision, "diagnostics": args.diagnostics, "cases": {}}
+    output = {"checkout_commit": revision, "diagnostics": args.diagnostics, "soak_seconds": args.soak_seconds, "cases": {}}
     for name, lanes, policy, burst in matrix:
         print(f"Running {name} ({args.episodes} episodes, {lanes} Gateways, {policy})", flush=True)
         results = run_case(scratch, checkout, args, name, lanes, policy, burst)

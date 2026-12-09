@@ -1501,6 +1501,8 @@ def process_event(
     is_postgres: bool,
     window_seconds: float = 3.0,
     latency_recorder: Optional[Callable[[str, float], None]] = None,
+    *,
+    inserted_in_transaction: bool = False,
 ) -> Optional[dict]:
     def measure(stage: str, started: float) -> None:
         if latency_recorder is not None:
@@ -1522,8 +1524,10 @@ def process_event(
         measure("fusion_lock_wait", started)
 
         started = monotonic()
-        existing_group = observation_group_for_event(cursor, event_id, is_postgres)
-        measure("fusion_observation_load", started)
+        existing_group = None
+        if not inserted_in_transaction:
+            existing_group = observation_group_for_event(cursor, event_id, is_postgres)
+            measure("fusion_observation_load", started)
         if existing_group:
             critical_mark("fusion_group_resolved")
             started = monotonic()

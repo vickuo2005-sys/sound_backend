@@ -3535,7 +3535,7 @@ def delete_event_by_event_id(event_id: str) -> dict:
     }
 
 
-def process_event_fusion_for_event(event_id: str) -> Optional[dict]:
+def process_event_fusion_for_event(event_id: str, *, admitted_event: Optional[dict] = None) -> Optional[dict]:
     def record_fusion_stage(name, elapsed):
         latency_diagnostics.record(name, elapsed)
         if name == "fusion_lock_wait":
@@ -3547,7 +3547,7 @@ def process_event_fusion_for_event(event_id: str) -> Optional[dict]:
     try:
         if use_postgres():
             connection = get_postgres_connection()
-        event_record = get_event_by_event_id(event_id, connection=connection)
+        event_record = admitted_event if admitted_event is not None else get_event_by_event_id(event_id, connection=connection)
         if not event_record:
             return None
 
@@ -3562,6 +3562,7 @@ def process_event_fusion_for_event(event_id: str) -> Optional[dict]:
                     is_postgres=True,
                     window_seconds=EVENT_FUSION_WINDOW_SECONDS,
                     latency_recorder=recorder,
+                    **({"inserted_in_transaction": True} if admitted_event is not None else {}),
                 )
 
         with get_sqlite_connection() as connection:
@@ -10008,6 +10009,7 @@ def gateway_device_state(cursor, report, job, canonical_id, live_alert):
     last_alert = telemetry_timestamp(report.event_time_ms) if canonical_id and live_alert else None
     cursor.execute(
         """
+        WITH saved AS (
         INSERT INTO device_status (
             device_id, latitude, longitude, battery, last_seen, status, last_event_id,
             last_event_at, last_ai_label, backend_status, updated_at
@@ -10028,19 +10030,16 @@ def gateway_device_state(cursor, report, job, canonical_id, live_alert):
             updated_at=NOW()
         WHERE device_status.last_seen IS NULL OR EXCLUDED.last_seen >= device_status.last_seen
         RETURNING *
+        )
+        SELECT saved.*, n.gateway_id, n.timestamp_ms
+        FROM saved LEFT JOIN gateway_cloud_nodes n USING (device_id)
         """,
         (report.device_id, report.latitude, report.longitude, report.battery, seen_at,
          "event" if last_alert else "online", canonical_id if last_alert else None,
          last_alert, report.label if live_alert else None, NODE_ALERT_HOLD_SECONDS),
     )
     state = cursor.fetchone()
-    if state is None:
-        return None
-    cursor.execute("SELECT gateway_id, timestamp_ms FROM gateway_cloud_nodes WHERE device_id=%s", (report.device_id,))
-    source = cursor.fetchone()
-    return {**enrich_device_status_row(serialize_db_row(dict(state))), **dict(source)} if source else (
-        enrich_device_status_row(serialize_db_row(dict(state)))
-    )
+    return enrich_device_status_row(serialize_db_row(dict(state))) if state else None
 
 
 def process_gateway_report(job, cursor):
@@ -10098,7 +10097,13 @@ def process_gateway_report(job, cursor):
                 already_fused = cursor.fetchone() is not None
             if not already_fused:
                 stage = monotonic()
-                event_group = process_event_fusion_for_event(canonical_id)
+                if initial["is_existing_event"]:
+                    event_group = process_event_fusion_for_event(canonical_id)
+                else:
+                    # This Gateway report supplies no clip or time-sync evidence.
+                    # Reuse its exact newly stored snapshot; existing events still reload the full row.
+                    snapshot = {**initial["saved_event"], "device_event_time_ms": report.event_time_ms}
+                    event_group = process_event_fusion_for_event(canonical_id, admitted_event=snapshot)
                 metrics["fusion_ms"] = (monotonic() - stage) * 1000
                 if event_group is None:
                     raise RuntimeError("Missing fusion group for Gateway alert")
@@ -10121,6 +10126,19 @@ def process_gateway_report(job, cursor):
                         region_track = process_tracking_for_event_group_region(event_group, return_unchanged=False)
                     metrics["tracking_ms"] = (monotonic() - stage) * 1000
                 event_group = with_realtime_alert_timing(event_group)
+                cursor.execute(
+                    '''
+                    SELECT array_agg(DISTINCT s.gateway_id ORDER BY s.gateway_id) AS gateway_ids
+                    FROM gateway_cloud_report_sources s
+                    WHERE s.report_id=%s OR s.report_id IN (
+                        SELECT r.id FROM gateway_cloud_reports r
+                        JOIN event_group_observations o ON o.event_id=r.canonical_event_id
+                        WHERE o.group_id=%s
+                    )
+                    ''',
+                    (job.id, event_group["id"]),
+                )
+                event_group["gateway_ids"] = cursor.fetchone()["gateway_ids"] or []
 
     device_row = gateway_device_state(cursor, report, job, canonical_id, live_alert)
     metrics["processing_ms"] = (monotonic() - started) * 1000
@@ -10162,8 +10180,6 @@ async def broadcast_gateway_report(result):
         await broadcast_device_status_update(device, gateway_update=True)
     if trace:
         result["gateway_latency"] = trace
-    if group:
-        await asyncio.to_thread(add_gateway_group_sources, [group])
     await broadcast_event_post_ingest_result(result)
 
 
