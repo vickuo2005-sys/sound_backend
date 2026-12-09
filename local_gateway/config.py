@@ -97,8 +97,10 @@ class Settings:
             raise ValueError("GATEWAY_ID must be a nonblank string of at most 160 characters") from None
 
         coalesce = os.getenv("GATEWAY_EVENT_COALESCE_MS", "50" if mode == "render-ingest" else "")
+        if coalesce.lower() == "off":
+            coalesce = ""
         if coalesce and (not coalesce.isascii() or not coalesce.isdecimal() or int(coalesce) > 1000):
-            raise ValueError("GATEWAY_EVENT_COALESCE_MS must be empty or an integer from 0 to 1000")
+            raise ValueError("GATEWAY_EVENT_COALESCE_MS must be off or an integer from 0 to 1000")
         return cls(
             gateway_id=gateway_id,
             db_path=Path(os.environ.get("GATEWAY_DB_PATH", f".local-runtime/gateway-{mode}.db")),

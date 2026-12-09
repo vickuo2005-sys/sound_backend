@@ -10099,7 +10099,7 @@ def process_gateway_report(job, cursor):
             if not already_fused:
                 stage = monotonic()
                 sql_before = profile.get("sql_io_ms", 0) if profile is not None else 0
-                if initial["is_existing_event"]:
+                if initial["is_existing_event"] or initial["fixed_location_cache_stale"]:
                     event_group = process_event_fusion_for_event(canonical_id)
                 else:
                     # This Gateway report supplies no clip or time-sync evidence.
