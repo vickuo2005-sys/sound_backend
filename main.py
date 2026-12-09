@@ -9932,7 +9932,9 @@ async def _broadcast_event_post_ingest_result(result: dict) -> None:
     region_track = result.get("region_track")
     active_alert_track = result.get("active_alert_track")
     localization_package = result.get("localization_package")
-    gateway_timing = {"gateway_latency": result["gateway_latency"]} if result.get("gateway_latency") else {}
+    gateway_timing = {"gateway_update": True} if result.get("gateway_update") else {}
+    if result.get("gateway_latency"):
+        gateway_timing["gateway_latency"] = result["gateway_latency"]
 
     if event_group:
         await safe_dashboard_broadcast(
@@ -9981,7 +9983,7 @@ async def _broadcast_event_post_ingest_result(result: dict) -> None:
             )
 
 
-async def broadcast_device_status_update(row: Optional[dict]) -> None:
+async def broadcast_device_status_update(row: Optional[dict], *, gateway_update=False) -> None:
     payload = dashboard_device_location_payload(row)
     if not payload:
         return
@@ -9989,6 +9991,7 @@ async def broadcast_device_status_update(row: Optional[dict]) -> None:
         {
             "type": "location_update",
             **payload,
+            **({"gateway_update": True} if gateway_update else {}),
         },
         "device_status_update",
     )
@@ -10132,6 +10135,7 @@ def process_gateway_report(job, cursor):
 
 
 async def broadcast_gateway_report(result):
+    result["gateway_update"] = True
     device = result["device_row"]
     if device:
         update_device_status_cache_row(device)
@@ -10151,10 +10155,11 @@ async def broadcast_gateway_report(result):
             "device_id": event["device_id"], "label": event["label"],
             "timestamp": event["timestamp"], **realtime_alert_timing(event),
             "gateway_group_id": group["id"] if group else None,
+            "gateway_update": True,
             **({"gateway_latency": trace} if trace else {}),
         }, "gateway_event_trigger")
     if device:
-        await broadcast_device_status_update(device)
+        await broadcast_device_status_update(device, gateway_update=True)
     if trace:
         result["gateway_latency"] = trace
     if group:

@@ -2795,6 +2795,15 @@
         }
 
         const gatewayAlertGroups = new Map();
+        let gatewayRenderFrame = 0;
+        function scheduleGatewayRender() {
+            if (gatewayRenderFrame) return;
+            gatewayRenderFrame = requestAnimationFrame(() => {
+                gatewayRenderFrame = 0;
+                renderOverview();
+                renderAll();
+            });
+        }
         function recordGatewayFrame(data, received) {
             requestAnimationFrame(() => requestAnimationFrame(() => {
                 const entries = window.gatewayBrowserLatency ||= [];
@@ -2824,8 +2833,10 @@
                 upsertEvent(event, !refinement);
                 upsertDevice({...data, ...(data.device || {}), device_id:data.device_id || data.device?.device_id, last_event_id:event.event_id, last_event_at:event.timestamp || event.created_at, status:'event'});
                 state.lastUpdate = new Date();
-                if (refinement) { renderOverview(); renderEventsView(); }
-                else renderAll();
+                if (data.gateway_update) {
+                    if (!refinement) renderLiveDetection();
+                    scheduleGatewayRender();
+                } else renderAll();
             } else if (['location_update','node_connected','node_heartbeat','node_live_update','node_disconnected','device_location_updated'].includes(data.type)) {
                 const node = data.node || data.device || data;
                 if (data.type === 'device_location_updated' && data.device === null) updateFixedLocationCache(null, data.device_id);
@@ -2833,17 +2844,24 @@
                     if (node.device_id) upsertDevice(node);
                     if (data.type === 'device_location_updated') updateFixedLocationCache(node);
                 }
-                state.lastUpdate = new Date(); renderMetrics(); renderNodeStatus(); renderNodesView(); renderHealth(); renderMap(); renderCommandBar();
+                state.lastUpdate = new Date();
+                if (data.gateway_update) scheduleGatewayRender();
+                else { renderMetrics(); renderNodeStatus(); renderNodesView(); renderHealth(); renderMap(); renderCommandBar(); }
             } else if (data.type === 'device_status_deleted') {
                 if (data.device_id) removeNodeFromDashboard(data.device_id);
             } else if (data.type === 'event_group') {
                 const groupReceivedAt=state.runtime?.critical_path_diagnostics_enabled === true?performance.now():null;
-                const group = data.group || data; const id = groupId(group); if (id) state.groups.set(id, group); state.lastUpdate = new Date(); renderOverview(); renderTracksView(); renderMap();
-                if (id && id === latestDetection()?.gateway_group_id) renderLiveDetection();
-                if(groupReceivedAt!==null) recordGroupMapTiming(data,groupReceivedAt,performance.now());
-                renderCommandBar();
+                const group = data.group || data; const id = groupId(group); if (id) state.groups.set(id, group); state.lastUpdate = new Date();
+                if (data.gateway_update) scheduleGatewayRender();
+                else {
+                    renderOverview(); renderTracksView(); renderMap();
+                    if(groupReceivedAt!==null) recordGroupMapTiming(data,groupReceivedAt,performance.now());
+                    renderCommandBar();
+                }
             } else if (data.type === 'track_update') {
-                const track = data.track || data; const id = trackId(track); if (id) state.tracks.set(id, track); state.lastUpdate = new Date(); renderOverview(); renderMotion(); renderTracksView(); renderMap(); renderCommandBar();
+                const track = data.track || data; const id = trackId(track); if (id) state.tracks.set(id, track); state.lastUpdate = new Date();
+                if (data.gateway_update) scheduleGatewayRender();
+                else { renderOverview(); renderMotion(); renderTracksView(); renderMap(); renderCommandBar(); }
             } else if (data.type === 'device_command_created') {
                 const current = commandState(data.device_id);
                 if (current.phase === 'sending' && (!current.command || current.command === data.command)) updateCommandState(data.device_id, {command:data.command || current.command, commandId:Number(data.command_id), delivery:data.delivery || current.delivery, phase:data.status === 'sent' ? 'delivered' : 'pending'});
