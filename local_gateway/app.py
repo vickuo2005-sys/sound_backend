@@ -85,6 +85,7 @@ async def upload_loop(
             await asyncio.to_thread(
                 store.finish, claim, outcome=result.outcome, reason=result.reason,
                 http_status=result.http_status, latency_ms=latency, retry_ms=retry_ms,
+                cloud_storage_ms=result.cloud_storage_ms,
             )
         except sqlite3.Error:
             logger.warning("SQLite outbox operation failed. Retrying in one second.")

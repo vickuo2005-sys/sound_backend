@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     outcome TEXT,
     reason TEXT,
     http_status INTEGER,
-    latency_ms INTEGER
+    latency_ms INTEGER,
+    cloud_storage_ms REAL
 );
 CREATE INDEX IF NOT EXISTS outbox_active ON outbox(id) WHERE state IN ('pending', 'sending');
 CREATE INDEX IF NOT EXISTS outbox_result ON outbox(result_at_ms DESC, id DESC);
@@ -72,6 +73,9 @@ class Store:
 
         expected = (gateway_id, backend_mode, backend_url)
         with self.connect(write=True) as connection:
+            columns = {column["name"] for column in connection.execute("PRAGMA table_info(outbox)")}
+            if "cloud_storage_ms" not in columns:
+                connection.execute("ALTER TABLE outbox ADD COLUMN cloud_storage_ms REAL")
             connection.execute(
                 "INSERT INTO queue_identity VALUES (1, ?, ?, ?) ON CONFLICT DO NOTHING", expected
             )
@@ -173,6 +177,7 @@ class Store:
         http_status: int | None,
         latency_ms: int,
         retry_ms: int | None,
+        cloud_storage_ms: float | None = None,
     ) -> None:
         now = utc_ms()
         state = {"acknowledged": "delivered", "retry": "pending", "rejected": "failed"}[outcome]
@@ -180,12 +185,13 @@ class Store:
             connection.execute(
                 """
                 UPDATE outbox SET state = ?, available_at_ms = ?, result_at_ms = ?, outcome = ?,
-                    reason = ?, http_status = ?, latency_ms = ?, error_count = error_count + ?
+                    reason = ?, http_status = ?, latency_ms = ?, cloud_storage_ms = ?,
+                    error_count = error_count + ?
                 WHERE id = ? AND state = 'sending' AND attempts = ?
                 """,
                 (
                     state, None if retry_ms is None else now + retry_ms, now, outcome,
-                    reason, http_status, latency_ms, int(state != "delivered"),
+                    reason, http_status, latency_ms, cloud_storage_ms, int(state != "delivered"),
                     claim.outbox_id, claim.attempt,
                 ),
             )
@@ -221,7 +227,7 @@ class Store:
             ).fetchone())
             latest = connection.execute(
                 """
-                SELECT outcome, reason, http_status, latency_ms, result_at_ms
+                SELECT outcome, reason, http_status, latency_ms, cloud_storage_ms, result_at_ms
                 FROM outbox WHERE result_at_ms IS NOT NULL ORDER BY result_at_ms DESC, id DESC LIMIT 1
                 """
             ).fetchone()

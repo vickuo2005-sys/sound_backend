@@ -83,11 +83,54 @@ void main() {
       expect(
         (await send(
           relayUri(port),
-          utf8.encode('{"device_id":"node_03","timestamp_ms":7}'),
+          utf8.encode('{"device_id":"node_05","timestamp_ms":7}'),
         )).code,
         422,
       );
       expect(captured.length, 2);
+    },
+  );
+
+  test(
+    'two relay targets independently carry all four configured nodes',
+    () async {
+      Future<({int port, List<List<int>> bytes})> launchLane() async {
+        final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => target.close(force: true));
+        final received = <List<int>>[];
+        target.listen((request) async {
+          received.add(await request.expand((bytes) => bytes).toList());
+          request.response
+            ..statusCode = 201
+            ..write('{"status":"accepted"}');
+          await request.response.close();
+        });
+        final relay = RelayServer(
+          gateway: localGateway(target.port),
+          token: token,
+        );
+        addTearDown(relay.close);
+        return (
+          port: await relay.start(InternetAddress.loopbackIPv4, 0),
+          bytes: received,
+        );
+      }
+
+      final first = await launchLane();
+      final second = await launchLane();
+      final reports = [
+        for (final id in ['node_01', 'node_02', 'node_03', 'node_04'])
+          utf8.encode(' { "device_id" : "$id", "timestamp_ms" : 7 } '),
+      ];
+      final accepted = await Future.wait([
+        send(relayUri(first.port), reports[0]),
+        send(relayUri(first.port), reports[1]),
+        send(relayUri(second.port), reports[2]),
+        send(relayUri(second.port), reports[3]),
+      ]);
+      expect(accepted.map((reply) => reply.code), everyElement(201));
+      expect(first.bytes, unorderedEquals(reports.take(2)));
+      expect(second.bytes, unorderedEquals(reports.skip(2)));
     },
   );
 

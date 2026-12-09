@@ -1,0 +1,485 @@
+
+"""Isolated five-process acceptance tests with durable PostgreSQL and the real legacy pipeline."""
+
+import json
+import math
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic, sleep
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
+import httpx
+import psycopg2
+import pytest
+from psycopg2 import sql
+
+from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, SCHEMA_VERSION, batch_digest, utc_ms
+from local_gateway.smoke import stop_process
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATION = ROOT / "migrations/v7_0_multi_gateway_ingestion.sql"
+LAB_DSN = os.getenv("MULTI_GATEWAY_TEST_PG_DSN", "")
+LAB_DB = re.compile(r"gateway_e2e_[0-9a-f]{12}")
+pytestmark = pytest.mark.skipif(not LAB_DSN, reason="Set MULTI_GATEWAY_TEST_PG_DSN to a disposable local PostgreSQL server")
+
+
+def run_sql(dsn, query, parameters=()):
+    with closing(psycopg2.connect(dsn)) as db, db, db.cursor() as cursor:
+        cursor.execute(query, parameters)
+        return cursor.fetchall() if cursor.description else None
+
+
+@pytest.fixture
+def lab_db():
+    target = urlsplit(LAB_DSN)
+    assert target.scheme in ("postgres", "postgresql")
+    assert target.hostname in ("127.0.0.1", "::1") and target.port
+    assert target.path == "/postgres" and target.query in ("", "sslmode=disable")
+    name = f"gateway_e2e_{uuid4().hex[:12]}"
+    assert LAB_DB.fullmatch(name)
+    dsn = urlunsplit(target._replace(path=f"/{name}"))
+    with closing(psycopg2.connect(LAB_DSN)) as admin, admin.cursor() as cursor:
+        admin.autocommit = True
+        cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            # PostgreSQL 17 executes the same reviewed SQL twice to check repeatability.
+            for _ in range(2):
+                run_sql(dsn, MIGRATION.read_text(encoding="utf-8"))
+            yield dsn
+        finally:
+            cursor.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+def free_ports(count):
+    with ExitStack() as stack:
+        listeners = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for listener in listeners:
+            listener.bind(("127.0.0.1", 0))
+        return [listener.getsockname()[1] for listener in listeners]
+
+
+class Lab:
+    def __init__(self, dsn, root, stack):
+        self.dsn = dsn
+        self.root = root
+        self.stack = stack
+        self.ports = dict(zip(("cloud", "gA", "gB", "rA", "rB"), free_ports(5)))
+        self.upload = {key: secrets.token_urlsafe() for key in ("gateway-A", "gateway-B")}
+        self.receive = {key: secrets.token_urlsafe() for key in ("A", "B")}
+        self.legacy_token = secrets.token_urlsafe()
+        self.preview_read = secrets.token_urlsafe()
+        self.preview_write = secrets.token_urlsafe()
+        self.processes = {}
+        self.http = stack.enter_context(httpx.Client(timeout=4, trust_env=False))
+
+    def url(self, service, suffix=""):
+        return f"http://127.0.0.1:{self.ports[service]}{suffix}"
+
+    def path(self, key):
+        return self.root / f"gateway-{key}.db"
+
+    def launch(self, name, arguments, settings):
+        port = self.ports[name]
+        base_env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("DATABASE_", "PG", "GATEWAY_", "SUPABASE_", "REDIS_",
+                                   "POSTGRES_", "GOOGLE_", "APP_ENV", "PRODUCTION_"))
+        }
+        with (self.root / f"{name}.log").open("ab") as log:
+            process = subprocess.Popen(
+                [sys.executable, *arguments, "--port", str(port)],
+                cwd=ROOT, env={**base_env, **settings}, stdout=log, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        self.processes[name] = process
+        self.stack.callback(stop_process, process)
+        self.wait(lambda: self.get(name, "/health"), f"{name} health")
+
+    def stop(self, name):
+        stop_process(self.processes.pop(name))
+
+    def cloud(self, *, paused=False, enabled=True, max_age_ms=120000):
+        arguments = (
+            ["-c", "import sys, main, uvicorn; main.gateway_cloud.paused=lambda: True; "
+                   "uvicorn.run(main.app, port=int(sys.argv[-1]))"]
+            if paused else ["-m", "uvicorn", "main:app"]
+        )
+        self.launch("cloud", arguments, {
+            "DATABASE_URL": self.dsn,
+            "APP_ENV": "development",
+            "POSTGRES_SCHEMA_AUTO_INIT": "true",
+            "GATEWAY_CLOUD_ENABLED": str(enabled).lower(),
+            "GATEWAY_CLOUD_TOKENS_JSON": json.dumps(self.upload),
+            "UPLOAD_TOKEN": self.legacy_token,
+            "GATEWAY_DASHBOARD_ENABLED": "true",
+            "GATEWAY_DASHBOARD_READ_TOKEN": self.preview_read,
+            "GATEWAY_DASHBOARD_WRITE_TOKEN": self.preview_write,
+            "DASHBOARD_V2_ENABLED": "true",
+            "LOCALIZATION_ENABLED": "true",
+            "TRACKING_ENABLED": "true",
+            "TRACK_MIN_REGION_NODES": "2",
+            "OBSERVATION_LIVE_TRACKING_MAX_AGE_MS": str(max_age_ms),
+        })
+
+    def gateway(self, key):
+        self.launch(f"g{key}", ["-m", "local_gateway", "gateway"], {
+            "GATEWAY_ID": f"gateway-{key}",
+            "GATEWAY_DB_PATH": str(self.path(key)),
+            "GATEWAY_BACKEND_MODE": "render-ingest",
+            "GATEWAY_BACKEND_URL": self.url("cloud", CLOUD_BATCH_PATH),
+            "GATEWAY_RECEIVE_TOKEN": self.receive[key],
+            "GATEWAY_UPLOAD_TOKEN": self.upload[f"gateway-{key}"],
+            "GATEWAY_BATCH_INTERVAL_SECONDS": "0.20",
+            "GATEWAY_HTTP_TIMEOUT_SECONDS": "1.5",
+            "GATEWAY_RETRY_BASE_SECONDS": "0.2",
+            "GATEWAY_RETRY_MAX_SECONDS": "0.8",
+        })
+
+    def relay(self, key):
+        self.launch(f"r{key}", ["-m", "local_gateway", "relay"], {
+            "GATEWAY_RELAY_TARGET": self.url(f"g{key}", "/v1/reports"),
+            "GATEWAY_RECEIVE_TOKEN": self.receive[key],
+        })
+
+    def bring_up(self, **options):
+        self.cloud(**options)
+        for key in "AB":
+            self.gateway(key)
+            self.relay(key)
+
+    def get(self, name, route, headers=None):
+        return self.http.get(self.url(name, route), headers=headers).raise_for_status().json()
+
+    def wait(self, read, label, timeout=35):
+        deadline = monotonic() + timeout
+        last = None
+        while monotonic() < deadline:
+            for name, process in self.processes.items():
+                assert process.poll() is None, f"{name} exited; see {self.root / (name + '.log')}"
+            try:
+                last = read()
+                if last:
+                    return last
+            except (httpx.RequestError, httpx.HTTPStatusError):
+                pass
+            sleep(0.04)
+        pytest.fail(f"Timed out waiting for {label}, last={last!r}; logs: {self.root}")
+
+    def push(self, key, payload, expected=201):
+        response = self.http.post(self.url(f"r{key}", "/relay"), json=payload)
+        assert response.status_code == expected, response.text
+        assert response.json() == payload
+
+    def batch(self, key, reports):
+        return {"schema_version": SCHEMA_VERSION, "gateway_id": f"gateway-{key}", "reports": reports}
+
+    def cloud_post(self, body, key="A", **kwargs):
+        headers = {"x-upload-token": self.upload[f"gateway-{key}"]}
+        return self.http.post(self.url("cloud", CLOUD_BATCH_PATH), headers=headers, json=body, **kwargs)
+
+    def stats(self, key):
+        return self.get(f"g{key}", "/stats", {"x-gateway-token": self.receive[key]})
+
+    def diagnostics(self, key):
+        gateway = f"gateway-{key}"
+        return self.get("cloud", f"/api/gateway/v1/diagnostics/{gateway}", {"x-upload-token": self.upload[gateway]})
+
+    def count(self, table):
+        return run_sql(self.dsn, sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)))[0][0]
+
+    def processed(self, expected):
+        return self.wait(lambda: run_sql(
+            self.dsn, "SELECT count(*) FROM gateway_cloud_reports WHERE processed_at_ms IS NOT NULL"
+        )[0][0] == expected, f"{expected} processed reports", timeout=90)
+
+    def groups(self):
+        return self.get("cloud", "/event-groups?limit=100")["event_groups"]
+
+    def release_check(self, *args, **env):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/multi_gateway_release.py"), *args],
+            env={**os.environ, **env}, capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert result.returncode == 0, result.stderr
+
+    def direct(self, report):
+        payload = {key: report[key] for key in ("event_id", "device_id", "latitude", "longitude", "label")}
+        payload["timestamp"] = datetime.fromtimestamp(report["event_time_ms"] / 1000, timezone.utc).isoformat()
+        return self.http.post(self.url("cloud", "/events"), json=payload,
+                              headers={"x-upload-token": self.legacy_token})
+
+
+@pytest.fixture
+def lab(lab_db, tmp_path):
+    with ExitStack() as stack:
+        yield Lab(lab_db, tmp_path, stack)
+
+
+# A compact triangle means the move from a segment midpoint to the hull centroid
+# remains within the default speed gate even with reports a fraction of a second apart.
+COORDS = [(25.0478, 121.5170), (25.0479, 121.5170), (25.0478, 121.51712)]
+
+
+def report(node, episode, event_time, *, stamp=None):
+    stamp = utc_ms() if stamp is None else stamp
+    detected = node != 4
+    lat, lon = COORDS[node - 1] if detected else (None, None)
+    return {
+        "device_id": f"node_{node:02}", "timestamp_ms": stamp,
+        "gps_time_ms": stamp if detected else None, "latitude": lat, "longitude": lon,
+        "detected": detected, "event_id": f"{episode}-{node}" if detected else None,
+        "event_time_ms": event_time if detected else None, "label": "drone" if detected else None,
+        "confidence": 0.93 if detected else None, "battery": 80 - node,
+    }
+
+
+def test_two_relays_fuse_and_preserve_legacy_isolation(lab):
+    from websockets.sync.client import connect
+
+    lab.bring_up()
+    now = utc_ms() - 4000
+    a, b, c, d = [report(node, "joint", now + offset, stamp=now + 1000)
+                  for node, offset in enumerate((0, 900, 600, 0), start=1)]
+    with connect(lab.url("cloud", "/ws/dashboard").replace("http://", "ws://")) as ws:
+        lab.push("A", a)
+        first = lab.wait(lambda: next(iter(lab.groups()), None), "single-node group")
+        assert first["region_type"] == "single_node"
+        lab.push("A", b)
+        segment = lab.wait(lambda: next((g for g in lab.groups() if g["node_count"] == 2), None), "two-node region")
+        assert segment["id"] == first["id"]
+        assert segment["region_geojson"]["type"] == "LineString"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sent = [pool.submit(lab.push, "B", item) for item in (c, d)]
+            for pending in sent:
+                pending.result()
+        lab.processed(4)
+        (merged,) = lab.groups()
+        assert merged["id"] == first["id"] and merged["node_count"] == 3
+        assert merged["region_geojson"]["type"] == "Polygon"
+        assert merged["gateway_ids"] == ["gateway-A", "gateway-B"]
+        (lanes,) = run_sql(lab.dsn, "SELECT payload FROM gateway_cloud_batches WHERE gateway_id='gateway-B'")
+        assert sorted(lanes[0]["reports"], key=lambda item: item["device_id"]) == [c, d]
+
+        latest = lab.get("cloud", f"/event-groups/{merged['id']}/localization")["latest"]
+        assert latest and latest["group_id"] == merged["id"]
+        assert lab.count("target_track_points") > 0
+        websocket_types = set()
+        deadline = monotonic() + 10
+        wanted = {"event_group", "event_trigger", "location_update", "localization_result", "track_update"}
+        while wanted - websocket_types and monotonic() < deadline:
+            websocket_types.add(json.loads(ws.recv(timeout=2))["type"])
+        assert wanted <= websocket_types
+
+    assert lab.count("events") == 3
+    assert lab.stats("A")["last_upload"]["reason"] == "render_persisted_ack"
+    assert lab.stats("B")["last_upload"]["reason"] == "render_persisted_ack"
+    batch_a = lab.batch("A", [a])
+    repeats = lab.cloud_post(batch_a)
+    assert repeats.status_code == 200
+    assert repeats.json()["duplicate"] is True and repeats.json()["message"] == CLOUD_ACK_MESSAGE
+
+    start = (lab.count("events"), lab.count("localization_results"), lab.count("target_track_points"))
+    retransmit = lab.cloud_post(lab.batch("B", [a]), "B")
+    assert retransmit.status_code == 201 and retransmit.json()["accepted_reports"] == 0
+    lab.push("A", a, expected=200)
+    assert run_sql(lab.dsn, """SELECT count(*) FROM gateway_cloud_report_sources s
+        JOIN gateway_cloud_reports r ON r.id=s.report_id WHERE r.report_key='event:joint-1'""") == [(2,)]
+    assert lab.direct(a).is_success
+    lab.processed(4)
+    assert start == (lab.count("events"), lab.count("localization_results"), lab.count("target_track_points"))
+
+    assert lab.cloud_post(lab.batch("B", [a])).status_code == 403
+    assert lab.http.post(lab.url("cloud", CLOUD_BATCH_PATH), json=batch_a,
+                         headers={"x-upload-token": "incorrect"}).status_code == 401
+    assert lab.cloud_post({**batch_a, "batch_id": "forbidden"}).status_code == 422
+    assert lab.cloud_post(lab.batch("A", [a] * 65)).status_code == 422
+    assert lab.cloud_post(lab.batch("A", [{**a, "device_id": f"distinct-{i}"} for i in range(33)])).status_code == 422
+    assert lab.http.post(lab.url("cloud", CLOUD_BATCH_PATH), content=b"x" * 131073,
+                         headers={"x-upload-token": lab.upload["gateway-A"]}).status_code == 413
+    assert lab.diagnostics("A")["processed"] == 2
+    assert lab.http.get(lab.url("cloud", "/api/gateway/v1/diagnostics/gateway-B"),
+                        headers={"x-upload-token": lab.upload["gateway-A"]}).status_code == 403
+
+    status = lab.get("cloud", "/api/gateway/v1/status")["gateways"]
+    assert [row["gateway_id"] for row in status] == ["gateway-A", "gateway-B"]
+    assert {n["device_id"] for n in status[1]["nodes"]} == {"node_01", "node_03", "node_04"}
+    assert all(set(n) == {"device_id", "timestamp_ms"} for g in status for n in g["nodes"])
+
+    dashboard = lab.http.get(lab.url("cloud", "/dashboard")).raise_for_status().text
+    assert 'id="gatewayCloudStatus"' in dashboard and "/api/gateway/v1/status" in dashboard
+    assert lab.http.get(lab.url("cloud", "/dashboard/gateway-test")).is_success
+
+    original = lab.count("gateway_cloud_reports")
+    test_ack = lab.http.post(lab.url("cloud", "/api/test-gateway"), json=batch_a,
+                             headers={"x-upload-token": lab.legacy_token})
+    preview_ack = lab.http.post(
+        lab.url("cloud", "/api/gateway-dashboard/reports"), json=batch_a,
+        headers={"x-gateway-dashboard-write-token": lab.preview_write,
+                 "idempotency-key": batch_digest(json.dumps(batch_a))},
+    )
+    assert test_ack.is_success and preview_ack.is_success, (test_ack.text, preview_ack.text)
+    assert lab.count("gateway_cloud_reports") == original and lab.count("events") == 3
+
+    legacy = report(3, "legacy-first", utc_ms() - 1000)
+    assert lab.direct(legacy).is_success
+    lab.wait(lambda: run_sql(lab.dsn, "SELECT 1 FROM event_group_observations WHERE event_id=%s",
+                              (legacy["event_id"],)), "direct Android event reaches fusion")
+    lab.push("B", legacy)
+    lab.processed(5)
+    assert lab.count("events") == 4
+    assert run_sql(lab.dsn, "SELECT processing_result FROM gateway_cloud_reports WHERE canonical_event_id=%s",
+                   (legacy["event_id"],)) == [("legacy_duplicate",)]
+
+
+def test_offline_independent_delivery_and_recovery_after_ack(lab):
+    lab.cloud(paused=True)
+    for key in "AB":
+        lab.gateway(key)
+        lab.relay(key)
+    now = utc_ms() - 1000
+    p = report(4, "recovery", now, stamp=now)
+    lab.stop("gA")
+    blocked = lab.http.post(lab.url("rA", "/relay"), json=report(1, "recovery", now))
+    assert blocked.status_code == 503
+    lab.push("B", p)
+    lab.wait(lambda: lab.stats("B")["delivered_batches"] == 1, "B independently gets durable cloud ACK")
+    assert lab.count("gateway_cloud_reports") == 1 and lab.count("events") == 0
+    assert lab.diagnostics("B")["pending"] == 1
+
+    lab.stop("cloud")
+    lab.gateway("A")
+    retained = report(1, "recovery", now, stamp=now)
+    lab.push("A", retained)
+    lab.wait(lambda: lab.stats("A")["errors"] >= 1, "A outbox retries while cloud offline")
+    with closing(sqlite3.connect(lab.path("A"))) as db:
+        (before,) = db.execute("SELECT body FROM outbox").fetchone()
+    lab.stop("gA")
+    lab.gateway("A")
+    lab.cloud()
+    lab.processed(2)
+    lab.wait(lambda: lab.stats("A")["delivered_batches"] == 1, "A acknowledges retained JSON after reboot")
+    with closing(sqlite3.connect(lab.path("A"))) as db:
+        after, attempts = db.execute("SELECT body, attempts FROM outbox").fetchone()
+    assert after == before and attempts >= 2
+    assert json.loads(after)["reports"] == [retained]
+    assert run_sql(lab.dsn, """SELECT payload, processing_result FROM gateway_cloud_reports
+        ORDER BY device_id""") == [(retained, "fused_live"), (p, "periodic")]
+    assert lab.count("events") == 1
+
+
+def test_failed_derived_write_rolls_back_and_retries_durable_report(lab):
+    lab.cloud(paused=True)
+    run_sql(lab.dsn, """
+        CREATE FUNCTION fail_gateway_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected ledger failure'; END;
+        $$;
+        CREATE TRIGGER fail_gateway_fixture BEFORE UPDATE OF processed_at_ms
+        ON gateway_cloud_reports FOR EACH ROW EXECUTE FUNCTION fail_gateway_fixture();
+    """)
+    now = utc_ms() - 800
+    payload = report(1, "atomic-retry", now)
+    assert lab.cloud_post(lab.batch("A", [payload])).status_code == 201
+    lab.stop("cloud")
+    lab.cloud()
+    lab.wait(lambda: lab.diagnostics("A")["processing_retries"] >= 1, "derived write rolled back")
+    assert lab.count("events") == lab.count("event_groups") == lab.count("localization_results") == 0
+    assert lab.count("gateway_cloud_reports") == 1
+    run_sql(lab.dsn, "DROP TRIGGER fail_gateway_fixture ON gateway_cloud_reports")
+    lab.processed(1)
+    assert lab.count("events") == lab.count("event_groups") == lab.count("localization_results") == 1
+
+    old = utc_ms() - 600_000
+    reports = [report(node, "history", old + node * 1200, stamp=old + 8000) for node in (1, 2, 3)]
+    assert lab.cloud_post(lab.batch("B", reports), "B").status_code == 201
+    lab.processed(4)
+    assert lab.count("events") == 4 and lab.count("target_track_points") == 0
+    assert run_sql(lab.dsn, "SELECT count(*) FROM gateway_cloud_reports WHERE processing_result='fused_historical'") == [(3,)]
+    history = next(g for g in lab.groups() if g["node_count"] == 3)
+    assert history["region_geojson"]["type"] == "Polygon" and history["is_live_alert"] is False
+
+
+def test_disabled_feature_keeps_existing_dashboard_and_api(lab):
+    lab.cloud(enabled=False)
+    assert lab.cloud_post(lab.batch("A", [report(1, "disabled", utc_ms())])).status_code == 404
+    assert lab.http.get(lab.url("cloud", "/api/gateway/v1/status")).status_code == 404
+    dashboard = lab.http.get(lab.url("cloud", "/dashboard")).raise_for_status().text
+    assert 'id="gatewayCloudStatus"' not in dashboard
+    assert lab.http.get(lab.url("cloud", "/dashboard/gateway-test")).is_success
+    assert lab.count("gateway_cloud_reports") == 0
+    lab.release_check("smoke", lab.url("cloud"))
+    db = urlsplit(lab.dsn)
+    lab.release_check("migrate", "--expect-host", db.hostname, "--expect-database", db.path.lstrip("/"),
+                      GATEWAY_MIGRATION_DATABASE_URL=lab.dsn)
+
+
+def percentiles(samples):
+    ordered = sorted(samples)
+    return dict(n=len(ordered), p50_ms=round(ordered[math.ceil(len(ordered) * 0.5) - 1], 2),
+                p95_ms=round(ordered[math.ceil(len(ordered) * 0.95) - 1], 2), max_ms=round(ordered[-1], 2))
+
+
+def test_fifty_episode_benchmark(lab):
+    lab.bring_up(max_age_ms=3600000)
+    episode_count = 50
+    anchor = utc_ms() - episode_count * 55_000 - 1000
+    for ix in range(episode_count):
+        now = anchor + ix * 55_000
+        serial = f"bench-{ix:02}"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for reached in (
+                pool.submit(lambda: [lab.push("A", report(node, serial, now + node * 1250)) for node in (1, 2)]),
+                pool.submit(lambda: [lab.push("B", report(node, serial, now + node * 1250)) for node in (3, 4)]),
+            ):
+                reached.result()
+    lab.processed(episode_count * 4)
+    lab.wait(lambda: all(lab.stats(key)["pending_reports"] == 0 for key in "AB"), "both outboxes acknowledged")
+    assert lab.count("events") == episode_count * 3
+    assert lab.count("event_groups") == episode_count
+    assert run_sql(lab.dsn, "SELECT count(*) FROM event_groups WHERE region_type = 'polygon'") == [(episode_count,)]
+    assert lab.count("localization_results") >= episode_count
+    assert lab.count("target_track_points") >= episode_count
+
+    with ExitStack() as stack:
+        dbs = [stack.enter_context(closing(sqlite3.connect(lab.path(key)))) for key in "AB"]
+        timing = [row for db in dbs for row in db.execute(
+            "SELECT result_at_ms - queued_at_ms, latency_ms FROM inbox JOIN outbox ON outbox.id=inbox.outbox_id"
+        )]
+        storage = [value for db in dbs for (value,) in db.execute(
+            "SELECT cloud_storage_ms FROM outbox WHERE state='delivered'"
+        )]
+        assert all(value is not None for value in storage)
+    stages = [row[0] for row in run_sql(lab.dsn, """
+        SELECT metrics || jsonb_build_object('received_to_processing_end_ms', processed_at_ms-received_at_ms)
+        FROM gateway_cloud_reports WHERE processing_result='fused_live'
+    """)]
+    results = {
+        "episodes": episode_count,
+        "events": lab.count("events"),
+        "polygons": episode_count,
+        "localizations": lab.count("localization_results"),
+        "track_points": lab.count("target_track_points"),
+        "gateway_receive_to_upload_start_estimate": percentiles([max(0, elapsed - http) for elapsed, http in timing]),
+        "gateway_receive_to_cloud_ack": percentiles([elapsed for elapsed, _ in timing]),
+        "cloud_storage_with_commit": percentiles(storage),
+        "ingest_sql_before_commit": percentiles([x[0] for x in run_sql(
+            lab.dsn, "SELECT ingest_ms FROM gateway_cloud_batches"
+        )]),
+    }
+    for key in ("event_db_ms", "fusion_ms", "localization_ms", "tracking_ms", "received_to_localization_ms", "received_to_processing_end_ms"):
+        results[key] = percentiles([m[key] for m in stages if key in m])
+    output = json.dumps(results, indent=2)
+    if path := os.getenv("MULTI_GATEWAY_BENCHMARK_OUTPUT"):
+        Path(path).write_text(output + "\n", encoding="utf-8")
+    print(output)

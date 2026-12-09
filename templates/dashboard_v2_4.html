@@ -789,6 +789,7 @@
         <section id="view-system" class="view" aria-labelledby="systemTitle"><div class="page-heading"><div><h1 id="systemTitle" class="page-title">系統狀態</h1><p class="page-description">__SYSTEM_DESCRIPTION__</p></div></div><div class="system-grid"><article class="card metric-card"><div class="metric-top"><span>AI 狀態</span><span class="metric-icon">AI</span></div><div id="aiMetric" class="metric-value">—</div><div id="aiDetail" class="metric-detail">尚無回報</div></article><article class="card metric-card"><div class="metric-top"><span>上傳佇列</span><span class="metric-icon">⇅</span></div><div id="queueMetric" class="metric-value">—</div><div id="queueDetail" class="metric-detail">節點未回報佇列數量</div></article>
             <article class="card rail-card"><div class="card-header"><h2 class="card-title">節點摘要</h2><span id="nodeCountBadge" class="badge legacy">0 台已回報</span></div><div class="card-body"><div id="nodeStatusList" class="node-list"></div></div></article>
             <article class="card rail-card"><div class="card-header"><h2 class="card-title">服務與資料來源</h2></div><div class="card-body"><div id="healthList" class="health-list"></div></div></article>
+            __GATEWAY_CLOUD_STATUS__
             <article class="card rail-card demo-diagnostics"><div class="card-header"><div><h2 class="card-title">Latency Diagnostics</h2><p class="muted" style="font-size:11px;margin-top:4px">最近 rolling samples；部署或重啟後歸零</p></div><span class="badge legacy">P50 / P95 / P99</span></div><div class="card-body"><div id="latencyDiagnosticsList" class="health-list"><div class="muted">尚無樣本</div></div><h3 style="font-size:12px;margin:16px 0 8px">Fusion / Tracking Breakdown</h3><div id="latencyDiagnosticsBreakdown" class="health-list"><div class="muted">尚無樣本</div></div></div></article>
             <article class="card rail-card demo-validation-scope"><div class="card-header"><h2 class="card-title">功能驗證範圍</h2></div><div class="card-body muted" style="font-size:11px">Classification：真機 transport 已驗證<br>Queue：僅顯示 node-reported 狀態<br>Motion：未完成多節點實地驗證<br>Prediction / ETA：僅模擬，未完成實地驗證</div></article>
         </div></section>
@@ -1180,7 +1181,7 @@
             const number = Number(value);
             return Number.isFinite(number) ? number : null;
         }
-        function parseTime(value) { const time = Date.parse(value || ''); return Number.isFinite(time) ? time : null; }
+        function parseTime(value) { const time = typeof value === 'number' ? value : Date.parse(value || ''); return Number.isFinite(time) ? time : null; }
         function eventTime(event) { return finite(event.alert_sequence_ms) ?? parseTime(event.timestamp || event.created_at) ?? 0; }
         function shortNodeId(value) { return String(value || '—').replace(/^node_/i, ''); }
         function formatTime(value) { const time = parseTime(value); return time === null ? '—' : new Intl.DateTimeFormat('zh-TW', {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}).format(time); }
@@ -1370,7 +1371,7 @@
             estimateList.innerHTML = groups.length ? groups.map(group => {
                 const id = groupId(group); const location = groupLocation(group); const devices = groupDeviceIds(group);
                 const uncertainty = finite(group.uncertainty_radius_m); const selected = id === state.selectedGroupId;
-                return `<article class="intelligence-item ${selected ? 'selected' : ''}"><div class="intelligence-item-head"><div><strong>${safe(groupLabel(group))}</strong><span>${safe(group.region_type || group.status || 'Fused event group')}</span></div><span>${safe(formatDateTime(group.region_updated_at || group.last_event_time || group.updated_at || group.created_at))}</span></div><div class="intelligence-meta"><div>Center<strong>${safe(formatCoordinate(location))}</strong></div><div>Uncertainty<strong>${safe(formatMeters(uncertainty))}</strong></div><div>Reporting nodes<strong>${devices.length || finite(group.node_count) || '—'}</strong></div><div>Group ID<strong>${safe(id || '—')}</strong></div></div><div class="intelligence-actions"><button class="action-button ${selected ? 'primary' : ''}" type="button" data-preview-group="${safe(id)}">${selected ? '再次回放' : '查看事件軌跡'}</button></div></article>`;
+                return `<article class="intelligence-item ${selected ? 'selected' : ''}"><div class="intelligence-item-head"><div><strong>${safe(groupLabel(group))}</strong><span>${safe(group.region_type || group.status || 'Fused event group')}</span></div><span>${safe(formatDateTime(group.region_updated_at || group.last_event_time || group.updated_at || group.created_at))}</span></div><div class="intelligence-meta"><div>Center<strong>${safe(formatCoordinate(location))}</strong></div><div>Uncertainty<strong>${safe(formatMeters(uncertainty))}</strong></div><div>Reporting nodes<strong>${devices.length || finite(group.node_count) || '—'}</strong></div><div>Group ID<strong>${safe(id || '—')}</strong></div>${group.gateway_ids?.length ? `<div>Gateway<strong>${safe(group.gateway_ids.join(', '))}</strong></div>` : ''}</div><div class="intelligence-actions"><button class="action-button ${selected ? 'primary' : ''}" type="button" data-preview-group="${safe(id)}">${selected ? '再次回放' : '查看事件軌跡'}</button></div></article>`;
             }).join('') : '<div class="empty-state"><div><strong>尚無可定位區域</strong>等待 Backend fusion 提供中心座標</div></div>';
 
             const tracks = [...state.tracks.values()].filter(track => trackPath(track).length >= 2).sort((a,b) => trackEndTime(b) - trackEndTime(a));
@@ -1399,6 +1400,30 @@
             if (viewName === 'tracks') renderTracksView();
             if (viewName === 'nodes') renderNodesView();
             if (['dashboard','simulation'].includes(viewName) && map) { google.maps.event.trigger(map, 'resize'); }
+        }
+
+        async function refreshGatewayCloudStatus() {
+            const card = document.getElementById('gatewayCloudStatus');
+            if (!card || document.hidden || !card.getClientRects().length) return;
+            try {
+                const {gateways} = await fetchJson('/api/gateway/v1/status', 5000);
+                const rows = gateways.map(gateway => {
+                    const row = document.createElement('div');
+                    const title = document.createElement('strong');
+                    title.textContent = gateway.gateway_id;
+                    const detail = document.createElement('div');
+                    detail.textContent = formatDateTime(gateway.last_received_at_ms);
+                    const nodes = document.createElement('div');
+                    nodes.textContent = gateway.nodes.map(node =>
+                        node.device_id + ' · ' + formatDateTime(node.timestamp_ms)
+                    ).join(' / ');
+                    row.append(title, detail, nodes);
+                    return row;
+                });
+                card.replaceChildren(...(rows.length ? rows : ['尚無 Gateway 回報']));
+            } catch {
+                card.textContent = '暫時無法讀取 Gateway 狀態';
+            }
         }
 
         async function fetchJson(url, timeoutMs = 9000) {
@@ -2886,6 +2911,11 @@
             document.getElementById('currentTime').textContent = new Intl.DateTimeFormat('zh-TW',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date());
             bootstrap();
             setInterval(() => { refreshDeviceSnapshot().catch(() => {}); }, 5000);
+            if (document.getElementById('gatewayCloudStatus')) {
+                document.querySelector('[data-view-target="system"]')?.addEventListener('click', refreshGatewayCloudStatus);
+                setInterval(refreshGatewayCloudStatus, 10000);
+                refreshGatewayCloudStatus();
+            }
             setInterval(() => { renderOverview(); renderLiveDetection(); renderMetrics(); renderMap(); }, 5000);
             setInterval(() => { refreshSnapshot('periodic').catch(() => { state.snapshotInFlight = false; }); }, 30000);
             setTimeout(() => { if (!mapStarted) showMapFallback(); }, 5000);

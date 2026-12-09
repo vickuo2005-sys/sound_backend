@@ -6,10 +6,11 @@ from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 
-from .contracts import Identifier
+from .contracts import CLOUD_BATCH_PATH, Identifier
 
 MOCK_URL = "http://127.0.0.1:8766/api/test-gateway"
 RENDER_TEST_URL = "https://sound-backend-staging.onrender.com/api/test-gateway"
+CLOUD_HOSTS = {"sound-backend.onrender.com", "sound-backend-staging.onrender.com"}
 GATEWAY_URL = "http://127.0.0.1:8765/v1/reports"
 RELAY_URL = "http://127.0.0.1:8767/relay"
 
@@ -69,8 +70,12 @@ class Settings:
         elif self.backend_mode == "render-test":
             if self.backend_url != RENDER_TEST_URL:
                 raise ValueError("render-test requires the staging HTTPS /api/test-gateway URL")
+        elif self.backend_mode == "render-ingest":
+            allowed = {f"https://{host}{CLOUD_BATCH_PATH}" for host in CLOUD_HOSTS}
+            if self.backend_url not in allowed:
+                loopback_url(self.backend_url, CLOUD_BATCH_PATH)
         else:
-            raise ValueError("GATEWAY_BACKEND_MODE must be mock or render-test")
+            raise ValueError("GATEWAY_BACKEND_MODE must be mock, render-test or render-ingest")
         if self.retry_base > self.retry_max:
             raise ValueError("GATEWAY_RETRY_BASE_SECONDS must be at most GATEWAY_RETRY_MAX_SECONDS")
         if str(self.db_path) == ":memory:":
@@ -79,7 +84,9 @@ class Settings:
     @classmethod
     def from_env(cls):
         mode = os.environ.get("GATEWAY_BACKEND_MODE", "mock")
-        default_url = RENDER_TEST_URL if mode == "render-test" else MOCK_URL
+        default_url = {"mock": MOCK_URL, "render-test": RENDER_TEST_URL}.get(mode, "")
+        if mode == "render-ingest" and not os.environ.get("GATEWAY_BACKEND_URL"):
+            raise ValueError("GATEWAY_BACKEND_URL is required for render-ingest")
 
         try:
             gateway_id = TypeAdapter(Identifier).validate_python(

@@ -54,6 +54,8 @@ from services.dashboard_payloads import (
 )
 from services.dashboard_v2_4 import render_dashboard_v2_4
 from services import gateway_dashboard
+from local_gateway.contracts import batch_digest
+from services.gateway_cloud import GatewayCloud, GatewayCloudStore, PostgresError, enabled as gateway_cloud_enabled, processing_connection
 from services.device_location_service import (
     DeviceLocationValidationError,
     location_map,
@@ -66,6 +68,8 @@ from services.event_fusion import (
     get_event_group_detail as get_fusion_group_detail,
     list_event_groups as list_fusion_groups,
     process_event as process_fusion_event,
+    lock_fusion_label as fusion_lock_label,
+    normalize_label as fusion_normalize_label,
     recompute_active_regions_for_device as recompute_fusion_regions_for_device,
 )
 from services.localization import localize_observations
@@ -100,9 +104,13 @@ from services.staging_write_freeze import (
 @asynccontextmanager
 async def application_lifespan(application):
     redis_shadow.start(latency_diagnostics)
+    gateway_task = asyncio.create_task(gateway_cloud.run()) if gateway_cloud_enabled() and use_postgres() else None
     try:
         yield
     finally:
+        if gateway_task is not None:
+            gateway_task.cancel()
+            await asyncio.gather(gateway_task, return_exceptions=True)
         await asyncio.to_thread(redis_shadow.stop)
 
 
@@ -490,7 +498,7 @@ node_manager = NodeManager(
 audio_stream_manager = AudioStreamManager(
     max_buffer_frames=max(1, int(LIVE_AUDIO_RING_BUFFER_SECONDS * 50))
 )
-tracking_update_lock = threading.Lock()
+tracking_update_lock = threading.RLock()
 tracking_discard_metrics_lock = threading.Lock()
 tracking_discard_metrics = {
     "late_measurement_discarded": 0,
@@ -1297,6 +1305,9 @@ def get_postgres_pool() -> Any:
 
 
 def get_postgres_connection() -> PooledPostgresConnection:
+    borrowed = processing_connection()
+    if borrowed is not None:
+        return borrowed
     started = monotonic()
     pool = get_postgres_pool()
     last_error: Optional[Exception] = None
@@ -4132,6 +4143,7 @@ def process_event_group_localization(
     group_id: str,
     *,
     post_ingest_reorder: bool = False,
+    track_result: bool = True,
 ) -> Optional[dict]:
     if not LOCALIZATION_ENABLED:
         return None
@@ -4173,7 +4185,7 @@ def process_event_group_localization(
     )
 
     track = None
-    if TRACKING_ENABLED:
+    if TRACKING_ENABLED and track_result:
         tracking_started = monotonic()
         track = process_tracking_for_localization(
             saved,
@@ -9773,6 +9785,18 @@ def process_event_initial_submission(event: SoundEvent, *, insert_only: bool = F
 
 
 def process_event_post_ingest(event_id: str, label: Optional[str], is_existing_event: bool) -> dict:
+    if gateway_cloud_enabled() and use_postgres():
+        with tracking_update_lock:
+            try:
+                if gateway_cloud_store.has_fused_event(event_id):
+                    return {}
+            except PostgresError:
+                logger.warning("Gateway event ownership check unavailable")
+            return process_legacy_event_post_ingest(event_id, label, is_existing_event)
+    return process_legacy_event_post_ingest(event_id, label, is_existing_event)
+
+
+def process_legacy_event_post_ingest(event_id: str, label: Optional[str], is_existing_event: bool) -> dict:
     post_ingest_started = monotonic()
     latency_diagnostics.begin_trace(event_id)
     event_group = None
@@ -9938,6 +9962,179 @@ async def broadcast_device_status_update(row: Optional[dict]) -> None:
         },
         "device_status_update",
     )
+
+
+def gateway_postgres_connection():
+    if not use_postgres():
+        raise HTTPException(503, "Gateway cloud ingestion requires PostgreSQL")
+    return get_postgres_connection()
+
+
+def gateway_device_state(cursor, report, job, canonical_id, live_alert):
+    seen_at = telemetry_timestamp(min(report.timestamp_ms, job.received_at_ms))
+    last_alert = telemetry_timestamp(report.event_time_ms) if canonical_id and live_alert else None
+    cursor.execute(
+        """
+        INSERT INTO device_status (
+            device_id, latitude, longitude, battery, last_seen, status, last_event_id,
+            last_event_at, last_ai_label, backend_status, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'connected', NOW())
+        ON CONFLICT (device_id) DO UPDATE SET
+            latitude=COALESCE(EXCLUDED.latitude, device_status.latitude),
+            longitude=COALESCE(EXCLUDED.longitude, device_status.longitude),
+            battery=EXCLUDED.battery, last_seen=EXCLUDED.last_seen, backend_status='connected',
+            last_event_id=CASE WHEN EXCLUDED.last_event_at IS NOT NULL AND
+                (device_status.last_event_at IS NULL OR EXCLUDED.last_event_at >= device_status.last_event_at)
+                THEN EXCLUDED.last_event_id ELSE device_status.last_event_id END,
+            last_event_at=GREATEST(EXCLUDED.last_event_at, device_status.last_event_at),
+            last_ai_label=CASE WHEN EXCLUDED.last_event_at IS NOT NULL AND
+                (device_status.last_event_at IS NULL OR EXCLUDED.last_event_at >= device_status.last_event_at)
+                THEN EXCLUDED.last_ai_label ELSE device_status.last_ai_label END,
+            status=CASE WHEN GREATEST(EXCLUDED.last_event_at, device_status.last_event_at)
+                   >= EXCLUDED.last_seen - (%s * interval '1 second') THEN 'event' ELSE 'online' END,
+            updated_at=NOW()
+        WHERE device_status.last_seen IS NULL OR EXCLUDED.last_seen >= device_status.last_seen
+        RETURNING *
+        """,
+        (report.device_id, report.latitude, report.longitude, report.battery, seen_at,
+         "event" if last_alert else "online", canonical_id if last_alert else None,
+         last_alert, report.label if live_alert else None, NODE_ALERT_HOLD_SECONDS),
+    )
+    state = cursor.fetchone()
+    if state is None:
+        return None
+    cursor.execute("SELECT gateway_id, timestamp_ms FROM gateway_cloud_nodes WHERE device_id=%s", (report.device_id,))
+    source = cursor.fetchone()
+    return {**enrich_device_status_row(serialize_db_row(dict(state))), **dict(source)} if source else (
+        enrich_device_status_row(serialize_db_row(dict(state)))
+    )
+
+
+def process_gateway_report(job, cursor):
+    """Run existing event, fusion, localization and tracking under the ledger transaction."""
+    started = monotonic()
+    report = job.report
+    outcome = "periodic"
+    initial = None
+    event_group = None
+    localization_package = None
+    region_track = None
+    canonical_id = None
+    metrics = {}
+    is_alert = report.detected and is_alert_event_label(report.label)
+    live_alert = (
+        is_alert
+        and -5_000 <= job.received_at_ms - report.event_time_ms <= OBSERVATION_LIVE_TRACKING_MAX_AGE_MS
+        and utc_wall_time_ms() - report.event_time_ms <= OBSERVATION_LIVE_TRACKING_MAX_AGE_MS
+    )
+    if report.detected:
+        event = SoundEvent(
+            event_id=report.event_id,
+            device_id=report.device_id,
+            timestamp=telemetry_timestamp(report.event_time_ms),
+            device_event_time_ms=report.event_time_ms,
+            latitude=report.latitude,
+            longitude=report.longitude,
+            label=report.label,
+            note=f"confidence={report.confidence:.6f}" if report.confidence is not None else None,
+        )
+        stage = monotonic()
+        try:
+            initial = process_event_initial_submission(event, insert_only=True)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise
+            namespaced = batch_digest(json.dumps([report.device_id, report.event_id]))
+            event = event.model_copy(update={"event_id": f"gateway-{namespaced}"})
+            initial = process_event_initial_submission(event, insert_only=True)
+        metrics["event_db_ms"] = (monotonic() - stage) * 1000
+        canonical_id = event.event_id
+        outcome = "legacy_duplicate" if initial["is_existing_event"] else "event_saved"
+        if is_alert:
+            # Use the same advisory label lock as the ordinary fusion path, including
+            # the existing-group check, so overlapping legacy and Gateway work agree.
+            fusion_lock_label(cursor, fusion_normalize_label(event.label), True)
+            cursor.execute(
+                "SELECT 1 FROM event_group_observations WHERE event_id=%s LIMIT 1",
+                (canonical_id,),
+            )
+            if not initial["is_existing_event"] or cursor.fetchone() is None:
+                stage = monotonic()
+                event_group = process_event_fusion_for_event(canonical_id)
+                metrics["fusion_ms"] = (monotonic() - stage) * 1000
+                if event_group is None:
+                    raise RuntimeError("Missing fusion group for Gateway alert")
+                outcome = "fused_live" if live_alert else "fused_historical"
+                stage = monotonic()
+                # The existing localization function retains its evidence-quality
+                # checks and region fallback. Save only one tracking measurement.
+                localization_package = process_event_group_localization(event_group["id"], track_result=False)
+                metrics["localization_ms"] = (monotonic() - stage) * 1000
+                if localization_package is not None:
+                    metrics["received_to_localization_ms"] = max(0, utc_wall_time_ms() - job.received_at_ms)
+                if live_alert:
+                    stage = monotonic()
+                    localization = (localization_package or {}).get("localization") or {}
+                    if TRACKING_ENABLED and localization.get("status") == "SUCCESS":
+                        region_track = process_tracking_for_localization(localization)
+                    else:
+                        region_track = process_tracking_for_event_group_region(event_group)
+                    metrics["tracking_ms"] = (monotonic() - stage) * 1000
+                event_group = with_realtime_alert_timing(event_group)
+
+    device_row = gateway_device_state(cursor, report, job, canonical_id, live_alert)
+    metrics["processing_ms"] = (monotonic() - started) * 1000
+    metrics["received_to_result_ms"] = max(0, utc_wall_time_ms() - job.received_at_ms)
+    return {
+        "outcome": outcome, "canonical_event_id": canonical_id, "metrics": metrics,
+        "device_row": device_row, "event_group": event_group, "localization_package": localization_package,
+        "region_track": region_track,
+        "saved_event": initial["saved_event"] if initial and not initial["is_existing_event"] and live_alert else None,
+    }
+
+
+async def broadcast_gateway_report(result):
+    device = result["device_row"]
+    if device:
+        update_device_status_cache_row(device)
+        await broadcast_device_status_update(device)
+    event = result["saved_event"]
+    if event:
+        payload = serialize_event_for_dashboard({**event, **realtime_alert_timing(event)})
+        await safe_dashboard_broadcast({
+            "type": "event_trigger", "event": payload, "event_id": event["event_id"],
+            "device": serialize_node_for_dashboard(device or {"device_id": event["device_id"]}),
+            "device_id": event["device_id"], "label": event["label"],
+            "timestamp": event["timestamp"], **realtime_alert_timing(event),
+        }, "gateway_event_trigger")
+    group = result.get("event_group")
+    if group:
+        await asyncio.to_thread(add_gateway_group_sources, [group])
+    if result.get("region_track"):
+        invalidate_tracks_cache()
+    await broadcast_event_post_ingest_result(result)
+
+
+def add_gateway_group_sources(groups: list[dict]) -> None:
+    if not gateway_cloud_enabled() or not groups or not use_postgres():
+        return
+    try:
+        sources = gateway_cloud_store.group_sources([str(group["id"]) for group in groups])
+    except Exception:
+        logger.warning("Gateway provenance unavailable")
+        return
+    for group in groups:
+        if ids := sources.get(str(group["id"])):
+            group["gateway_ids"] = ids
+
+
+gateway_cloud_store = GatewayCloudStore(gateway_postgres_connection)
+gateway_cloud = GatewayCloud(
+    gateway_cloud_store, process_gateway_report, broadcast_gateway_report,
+    paused=staging_write_freeze_active, processing_lock=tracking_update_lock,
+)
+app.include_router(gateway_cloud.router)
+
 
 
 def run_device_event_status_worker(
@@ -11014,6 +11211,7 @@ def event_groups(
             label_filter=label,
         )
     ]
+    add_gateway_group_sources(groups)
     return {
         "status": "success",
         "count": len(groups),
@@ -11029,6 +11227,7 @@ def event_group_detail(group_id: str):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Event group not found",
         )
+    add_gateway_group_sources([group])
     return {
         "status": "success",
         "group": with_realtime_alert_timing(group),
@@ -15718,6 +15917,7 @@ def dashboard_v2_4() -> HTMLResponse:
             location_token_required=location_write_token_required(),
             demo_stable_mode=DEMO_STABLE_MODE,
             gateway_dashboard_enabled=gateway_dashboard.enabled(),
+            gateway_cloud_enabled=gateway_cloud_enabled(),
         )
     )
 

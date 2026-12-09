@@ -194,7 +194,7 @@ class _RelayPageState extends State<RelayPage> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 12),
           const Text('節點最近收件（HTTP）'),
-          for (final node in const ['node_01', 'node_02'])
+          for (final node in relayNodeIds)
             Text('$node  ${_lastSeen(relay?.lastSeen[node])}'),
           if (timing != null) ...[
             const Divider(),

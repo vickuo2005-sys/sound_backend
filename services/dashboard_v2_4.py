@@ -33,6 +33,7 @@ def render_dashboard_v2_4(
     location_token_required: bool = True,
     demo_stable_mode: bool = False,
     gateway_dashboard_enabled: bool = False,
+    gateway_cloud_enabled: bool = False,
 ) -> str:
     html = TEMPLATE_PATH.read_text(encoding="utf-8")
     if demo_stable_mode:
@@ -140,8 +141,15 @@ def render_dashboard_v2_4(
         gateway_panel = GATEWAY_PANEL_PATH.read_text(encoding="utf-8")
         gateway_script = "<script>" + GATEWAY_SCRIPT_PATH.read_text(encoding="utf-8") + "</script>"
 
+    gateway_status = (
+        '<article class="card rail-card"><div class="card-header">'
+        '<h2 class="card-title">Gateway 來源</h2></div>'
+        '<div id="gatewayCloudStatus" class="card-body health-list" aria-live="polite">載入中…</div></article>'
+        if gateway_cloud_enabled else ""
+    )
     return (
         html.replace("__MAPS_SCRIPT_TAG__", maps_script_tag)
+        .replace("__GATEWAY_CLOUD_STATUS__", gateway_status)
         .replace("__GATEWAY_DASHBOARD_NAV__", gateway_nav)
         .replace("__GATEWAY_DASHBOARD_VIEW__", gateway_panel)
         .replace("__GATEWAY_DASHBOARD_SCRIPT__", gateway_script)

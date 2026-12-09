@@ -1,9 +1,12 @@
+import hashlib
 from time import time_ns
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 SCHEMA_VERSION = "gateway.telemetry.batch.v1"
+CLOUD_BATCH_PATH = "/api/gateway/v1/batches"
+CLOUD_ACK_MESSAGE = "gateway batch persisted"
 MAX_REPORTS = 64
 MAX_NODES = 32
 MAX_TIMESTAMP_MS = 253_402_300_799_999
@@ -18,6 +21,10 @@ def nonblank(value: str) -> str:
 
 Identifier = Annotated[str, Field(strict=True, min_length=1, max_length=160), AfterValidator(nonblank)]
 Label = Annotated[str, Field(strict=True, min_length=1, max_length=80), AfterValidator(nonblank)]
+
+
+def batch_digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def utc_ms() -> int:

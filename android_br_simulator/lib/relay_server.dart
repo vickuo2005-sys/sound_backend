@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-const _allowedNodes = {'node_01', 'node_02'};
+const relayNodeIds = {'node_01', 'node_02', 'node_03', 'node_04'};
 const _bodyLimit = 16 * 1024;
 
 Uri gatewayEndpoint(String host, int port) {
@@ -146,7 +146,7 @@ class RelayServer {
     }
 
     if (report is! Map ||
-        !_allowedNodes.contains(report['device_id']) ||
+        !relayNodeIds.contains(report['device_id']) ||
         report['timestamp_ms'] is! int ||
         (report['event_id'] != null && report['event_id'] is! String)) {
       await _respond(request, 422, 'invalid_node_report');

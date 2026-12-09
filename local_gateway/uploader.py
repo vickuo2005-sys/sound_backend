@@ -8,7 +8,7 @@ from time import monotonic
 import httpx
 
 from .config import Settings
-from .contracts import utc_ms
+from .contracts import CLOUD_ACK_MESSAGE, batch_digest, utc_ms
 
 ACK_MESSAGE = "gateway payload received"
 
@@ -19,6 +19,7 @@ class UploadResult:
     reason: str
     http_status: int | None = None
     retry_after: str | None = None
+    cloud_storage_ms: float | None = None
 
 
 def matching_ack(response: httpx.Response, batch_json: str) -> bool:
@@ -32,6 +33,30 @@ def matching_ack(response: httpx.Response, batch_json: str) -> bool:
             and ack["received_at_ms"] >= 0
             and json.dumps(ack.get("received"), sort_keys=True, allow_nan=False)
             == json.dumps(json.loads(batch_json), sort_keys=True)
+        )
+    except (ValueError, RecursionError):
+        return False
+
+
+def matching_cloud_ack(response: httpx.Response, settings: Settings, batch_json: str) -> bool:
+    try:
+        ack = response.json()
+        count = len(json.loads(batch_json)["reports"])
+        return (
+            isinstance(ack, dict)
+            and response.status_code in (200, 201)
+            and ack.get("status") == "ok"
+            and ack.get("message") == CLOUD_ACK_MESSAGE
+            and ack.get("gateway_id") == settings.gateway_id
+            and ack.get("digest") == batch_digest(batch_json)
+            and type(ack.get("received_at_ms")) is int
+            and ack["received_at_ms"] >= 0
+            and type(ack.get("report_count")) is int
+            and ack["report_count"] == count
+            and type(ack.get("accepted_reports")) is int
+            and 0 <= ack["accepted_reports"] <= count
+            and ack.get("duplicate") is (response.status_code == 200)
+            and (response.status_code != 200 or ack["accepted_reports"] == 0)
         )
     except (ValueError, RecursionError):
         return False
@@ -59,9 +84,20 @@ async def upload(
         result = UploadResult("retry", "network_error")
     else:
         code = response.status_code
-        if response.is_success and matching_ack(response, batch_json):
-            reason = "mock_backend_ack" if settings.backend_mode == "mock" else "render_test_api_ack"
-            result = UploadResult("acknowledged", reason, code)
+        valid_ack = response.is_success and (
+            matching_cloud_ack(response, settings, batch_json)
+            if settings.backend_mode == "render-ingest"
+            else matching_ack(response, batch_json)
+        )
+        if valid_ack:
+            reason = {
+                "mock": "mock_backend_ack",
+                "render-test": "render_test_api_ack",
+                "render-ingest": "render_persisted_ack",
+            }[settings.backend_mode]
+            storage = response.json().get("storage_ms") if settings.backend_mode == "render-ingest" else None
+            storage_ms = storage if type(storage) in (int, float) and 0 <= storage <= 3_600_000 else None
+            result = UploadResult("acknowledged", reason, code, cloud_storage_ms=storage_ms)
         elif response.is_success:
             result = UploadResult("rejected", "invalid_ack", code)
         elif code in (408, 425, 429) or 500 <= code <= 599:
