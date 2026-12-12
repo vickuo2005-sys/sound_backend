@@ -364,6 +364,21 @@ class GatewayCloudStore:
             )
             return {str(row["group_id"]): row["gateway_ids"] for row in cursor.fetchall()}
 
+    def event_groups(self, event_ids: list[str]) -> dict[str, str]:
+        if not event_ids:
+            return {}
+        with closing(self.connect()) as db, db, db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT o.event_id, o.group_id
+                FROM event_group_observations o
+                WHERE o.event_id=ANY(%s) AND EXISTS (
+                    SELECT 1 FROM gateway_cloud_reports r WHERE r.canonical_event_id=o.event_id
+                )
+                """, (event_ids,),
+            )
+            return {row["event_id"]: str(row["group_id"]) for row in cursor.fetchall()}
+
 
 class GatewayCloud:
     def __init__(self, store, process, broadcast, *, paused, processing_lock):
@@ -410,6 +425,8 @@ class GatewayCloud:
         if self.wakeup is not None:
             self.wakeup.set()
         response.status_code = 200 if result["duplicate"] else 201
+        if validation_ms is not None:
+            logger.info("Gateway batch digest=%s received_mono=%.9f", result["digest"], started)
         return result
 
     def status(self, response: Response) -> dict:

@@ -137,8 +137,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except sqlite3.Error:
             raise HTTPException(status_code=503, detail="Local storage unavailable") from None
         if started is not None:
-            timing_logger.info("Gateway persist event=%s device=%s timestamp_ms=%s sqlite_ack_ms=%.3f",
-                               report.event_id, report.device_id, report.timestamp_ms, (monotonic() - started) * 1000)
+            persisted = monotonic()
+            timing_logger.info(
+                "Gateway persist event=%r device=%r timestamp_ms=%s sqlite_ack_ms=%.3f received_mono=%.9f persisted_mono=%.9f inserted=%d",
+                report.event_id, report.device_id, report.timestamp_ms, (persisted - started) * 1000,
+                started, persisted, inserted,
+            )
         if inserted:
             app.state.incoming.set()
             return {"status": "accepted"}

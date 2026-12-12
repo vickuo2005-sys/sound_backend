@@ -189,6 +189,7 @@
         .coordinate-point.event { z-index: 3; border-color: #ffedbd; border-radius: 999px; color: #2a1702; background: var(--warning); }
         .coordinate-point.offline { opacity: .55; background: #27425c; }
         .coordinate-point-label { position: absolute; z-index: 4; transform: translate(-50%, 18px); color: #dcecff; white-space: nowrap; text-shadow: 0 1px 3px #000; font-size: 10px; font-weight: 700; }
+        #overviewGatewayAlert { padding: 9px 14px; color: #fed7aa; background: #38271d; font-size: 13px; font-weight: 700; }
         .coordinate-footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 11px; }
         .map-tools { display: flex; gap: 8px; flex-wrap: wrap; }
         .ghost-button, .filter-button, .action-button {
@@ -573,7 +574,7 @@
             #overviewMapSlot .map-fallback { min-height:0; flex:1; padding:10px 14px; }
             #overviewMapSlot .coordinate-shell { height:100%; min-height:0; display:flex; flex-direction:column; gap:6px; }
             #overviewMapSlot .coordinate-heading { flex-shrink:0; }
-            #overviewMapSlot .coordinate-plot { min-height:90px; flex:1; }
+            #overviewMapSlot .coordinate-plot { min-height:128px; flex:1; }
             #overviewMapSlot .coordinate-footer { font-size:12px; padding:0; flex-shrink:0; }
         }
         @media(min-width:900px) and (max-width:1099px) {
@@ -709,6 +710,7 @@
                             <div><h2 class="card-title">節點與偵測位置</h2><div class="map-legend"><span><b class="legend-symbol">●</b> 在線節點</span><span><b class="legend-symbol" style="color:#94a3b8">●×</b> 離線節點</span><span><b class="legend-symbol event">●</b> 偵測紀錄</span><span><b class="legend-symbol event">◎</b> 區域估測</span><span><b class="legend-symbol track">━</b> 歷史軌跡</span><span><b class="legend-symbol event">△</b> 參與節點範圍</span>__SIMULATION_MAP_LEGEND__</div><div class="muted" style="font-size:13px">固定節點離線後仍保留在地圖；警示線與範圍表示參與偵測的節點，並非無人機實際位置。</div></div>
                             <div class="map-tools">__SIMULATION_CONTROLS__<button id="fitMapButton" class="ghost-button" aria-label="縮放以顯示所有節點與事件">顯示所有位置</button></div>
                         </div>
+                        <div id="overviewGatewayAlert" role="status" hidden></div>
                         <div id="map" role="application" aria-label="Google Maps 節點與事件地圖"></div>
                         <div id="mapFallback" class="map-fallback">
                             <div class="coordinate-shell">
@@ -1213,7 +1215,12 @@
         }
         window.v22DroneTargetIcon=v22DroneTargetIcon;
         function classIcon(event) { return String(classLabel(event)).toLowerCase() === 'drone' ? droneSvg() : safe(classIcons[modelLabel(event)] || '•'); }
-        function modelScore(event) { return finite(classificationOf(event)?.confidence ?? event?.model_confidence ?? event?.dashboard_presentation?.model_score); }
+        function modelScore(event) {
+            const score = classificationOf(event)?.confidence ?? event?.model_confidence ?? event?.dashboard_presentation?.model_score;
+            // Gateway V1 stores a single confidence in the legacy event note.
+            const reported = /^confidence=(0(?:\.\d+)?|1(?:\.0+)?)$/.exec(event?.note || '');
+            return finite(score ?? reported?.[1]);
+        }
         function eventLocation(event) {
             const lat = finite(event?.effective_latitude ?? event?.latitude);
             const lng = finite(event?.effective_longitude ?? event?.longitude);
@@ -1317,6 +1324,7 @@
         function trackId(track) { return String(track?.id ?? track?.track_id ?? ''); }
         function groupTime(group) { return parseTime(group?.region_updated_at || group?.last_event_time || group?.updated_at || group?.created_at) || 0; }
         function groupLocation(group) {
+            if (group?.gateway_ids?.length && group.region_type === 'single_node') return null;
             const lat = finite(group?.region_center_lat ?? group?.estimated_lat);
             const lng = finite(group?.region_center_lng ?? group?.estimated_lng);
             return lat === null || lng === null ? null : {lat, lng};
@@ -1439,11 +1447,16 @@
         }
 
         async function refreshSnapshot(reason = 'initial') {
-            if (state.snapshotInFlight) return;
+            if (state.snapshotInFlight) {
+                if (reason === 'reconnect') state.pendingSnapshotReason = reason;
+                return;
+            }
             // The 5-second device poll starts before the 30-second snapshot tick.
             // Defer one full refresh instead of dropping every coincident tick.
             if (deviceSnapshotPollInFlight) {
-                if (reason === 'periodic') state.pendingSnapshotReason = reason;
+                if (reason === 'reconnect' || (reason === 'periodic' && !state.pendingSnapshotReason)) {
+                    state.pendingSnapshotReason = reason;
+                }
                 return;
             }
             state.snapshotInFlight = true;
@@ -1451,6 +1464,10 @@
             state.snapshotEventUpdates = eventUpdates;
             const deviceUpdates = new Map();
             state.snapshotDeviceUpdates = deviceUpdates;
+            const groupUpdates = new Map();
+            const trackUpdates = new Map();
+            state.snapshotGroupUpdates = groupUpdates;
+            state.snapshotTrackUpdates = trackUpdates;
             const locationsVersion = state.locationsVersion;
             const requests = [
                 fetchJson('/events?limit=100'), fetchJson('/device-status'),
@@ -1462,6 +1479,8 @@
             state.snapshotInFlight = false;
             state.snapshotEventUpdates = null;
             state.snapshotDeviceUpdates = null;
+            state.snapshotGroupUpdates = null;
+            state.snapshotTrackUpdates = null;
             state.devicesFailed = devicesResult.status !== 'fulfilled' || !Array.isArray(devicesResult.value?.devices);
             state.eventsFailed = eventsResult.status !== 'fulfilled' || !Array.isArray(eventsResult.value?.events);
             state.backendConnected = healthResult.status === 'fulfilled' || eventsResult.status === 'fulfilled';
@@ -1481,9 +1500,11 @@
             }
             if (tracksResult.status === 'fulfilled' && Array.isArray(tracksResult.value.tracks)) {
                 state.tracks.clear(); tracksResult.value.tracks.forEach(track => { const id = trackId(track); if (id) state.tracks.set(id, track); });
+                trackUpdates.forEach((track, id) => state.tracks.set(id, track));
             }
             if (groupsResult.status === 'fulfilled' && Array.isArray(groupsResult.value.event_groups)) {
                 state.groups.clear(); groupsResult.value.event_groups.forEach(group => { const id = groupId(group); if (id) state.groups.set(id, group); });
+                groupUpdates.forEach((group, id) => state.groups.set(id, group));
             }
             if (locationsVersion === state.locationsVersion && locationsResult.status === 'fulfilled' && locationsResult.value?.status === 'success' && Array.isArray(locationsResult.value.device_locations)) {
                 state.fixedLocations = new Map(locationsResult.value.device_locations.map(row => [row.device_id,row]));
@@ -1494,6 +1515,11 @@
             renderAll();
             if (!state.backendConnected) showToast('Backend snapshot 讀取失敗，將於 WebSocket 重連後再試');
             if (reason === 'reconnect') showToast('即時連線已恢復，snapshot 已同步');
+            if (state.pendingSnapshotReason) {
+                const pending = state.pendingSnapshotReason;
+                state.pendingSnapshotReason = null;
+                await refreshSnapshot(pending);
+            }
         }
 
         async function refreshDeviceSnapshot() {
@@ -1594,6 +1620,7 @@
                 statusRow('事件資料',data.eventsFresh?'已更新':'待確認 / 已過期',data.eventsFresh);
             document.getElementById('overviewDroneCount').textContent = data.recentDroneCount ?? '—';
             document.getElementById('overviewDroneNote').textContent = data.eventsFresh ? '近 60 秒無人機聲音紀錄，非無人機架數' : '事件同步尚未完成，暫不判定';
+            renderGatewayAlert();
             document.getElementById('overviewNodeNote').textContent = data.nodesFresh ? `${data.online} 在線 · ${data.offline} 離線 · ${data.missingLocation} 未設定位置` : '狀態待確認；以下保留最後回報';
             const nodes = document.getElementById('overviewNodes');
             const nodeHTML = data.devices.map(d=>`<button type="button" class="overview-node" data-overview-node="${safe(d.id)}"><span class="overview-node-dot ${!data.nodesFresh?'unknown':d.online?'online':'offline'}" aria-hidden="true">●</span><span><strong>${safe(shortNodeId(d.id))}</strong><small>${d.located?'位置已設定':'尚無位置'} · ${safe(formatTime(d.lastSeen))}</small></span><span class="overview-node-state">${!data.nodesFresh?'待確認':!d.online?'離線':d.listening?'監聽中':'尚未監聽'}</span></button>`).join('') || '<p class="overview-empty">尚無節點回報。連接手機 APP 後，節點會自動出現在這裡。</p>';
@@ -1608,6 +1635,21 @@
                 events.innerHTML=eventHTML;
                 events.querySelectorAll('[data-overview-event]').forEach(button=>button.onclick=()=>selectEvent(button.dataset.overviewEvent));
             }
+        }
+
+        function renderGatewayAlert() {
+            const alert = document.getElementById('overviewGatewayAlert');
+            const event = latestDetection();
+            const active = Boolean(event?.gateway_group_id && event.alert_accepted_in_time === true
+                && Date.now() <= parseTime(event.alert_expires_at));
+            alert.hidden = !active;
+            if (!active) return;
+            const group = state.groups.get(event.gateway_group_id);
+            const status = group?.reporting_node_count >= 2 ? '已融合' : '初步警報';
+            const text = `${classLabel(event)} · ${status} · 節點 ${shortNodeId(event.device_id)}`;
+            alert.dataset.eventId = event.event_id;
+            alert.dataset.gatewayGroup = event.gateway_group_id;
+            if (alert.textContent !== text) alert.textContent = text;
         }
 
         function renderCommandBar() {
@@ -1664,7 +1706,7 @@
             const estimate = event.gateway_group_id ? state.groups.get(event.gateway_group_id) : null;
             const preliminary = event.gateway_group_id && (!estimate || estimate.reporting_node_count < 2);
             const detectionEyebrow = recent ? (preliminary ? '初步偵測・等待其他節點回報' : '近期收到的偵測') : '最後一次收到的紀錄・非目前偵測';
-            body.innerHTML = `<div class="detection-layout">
+            body.innerHTML = `<div class="detection-layout" data-event-id="${safe(event.event_id || '')}" data-gateway-group="${safe(event.gateway_group_id || '')}">
                 <div class="detection-icon" aria-hidden="true">${classIcon(event)}</div>
                 <div><div class="eyebrow">${safe(detectionEyebrow)}</div><h2 class="detection-name">${safe(classLabel(event))}</h2><div class="detection-zh">${safe(classNameZh(event))}</div>
                 <div class="confidence-row"><span class="muted">Model score / 模型分數</span><strong class="confidence-value">${formatPercent(score)}</strong></div>
@@ -1886,6 +1928,7 @@
             }).join('');
             if (!selected) { grid.innerHTML = `<div class="empty-state"><div><strong>沒有可選節點</strong>${restoreButton || '等待節點資料'}</div></div>`; return; }
             const status = nodeState(selected); const location = nodeLocation(selected); const mode = normalizedMode(selected);
+            const battery = finite(selected.battery);
             const rawLocation = (() => { const lat = finite(selected.raw_latitude ?? selected.latitude); const lng = finite(selected.raw_longitude ?? selected.longitude); return lat === null || lng === null ? null : {lat,lng}; })();
             const fixedLocation = (() => { const lat = finite(selected.fixed_latitude); const lng = finite(selected.fixed_longitude); return lat === null || lng === null ? null : {lat,lng}; })();
             const baseReason = commandDisabledReason(selected); const listeningKnown = typeof selected.is_listening === 'boolean';
@@ -1896,7 +1939,7 @@
                 && (state.devices.has(selected.device_id) || state.fixedLocations.has(selected.device_id));
             grid.innerHTML = `<div class="node-control-layout"><article class="card"><div class="card-header"><h2 class="card-title">節點清單</h2><span class="badge legacy">${devices.filter(device=>state.devices.has(device.device_id)).length} 台已回報</span></div><div class="node-picker">${nodeList}${restoreButton}</div></article>
                 <article class="card selected-node-card"><div class="card-header"><div class="selected-node-title"><span class="node-shape" aria-hidden="true">${nodeShapeText(selected.device_id)}</span><div><h2 class="card-title">節點 ${safe(shortNodeId(selected.device_id))}</h2><span class="muted" style="font-size:11px">${safe(selected.device_id)}</span></div></div><span class="state-text ${status.css}">${status.text}</span></div><div class="selected-node-body">
-                    <div class="node-detail-list"><div>監聽狀態<strong>${selected.is_listening === true ? '監聽中' : (selected.is_listening === false ? '已停止' : '—')}</strong></div><div>運作模式<strong>${mode === 'collection' ? '蒐集模式' : (mode === 'detection' ? '偵測模式' : '—')}</strong></div><div>目前採用位置 <span class="location-source-chip">${safe(displayLocationSource(selected))}</span><strong>${safe(formatCoordinate(location))}</strong></div><div>節點回報 GPS<strong>${safe(formatCoordinate(rawLocation))}${finite(selected.gps_accuracy_m) === null ? '' : ` · ${safe(formatMeters(selected.gps_accuracy_m))}`}</strong></div><div>AI 狀態<strong>${safe(selected.ai_status || '尚無回報')}</strong></div><div>後端連線<strong>${safe(selected.backend_status || '尚無回報')}</strong></div><div>最近回報<strong>${safe(formatDateTime(selected.last_seen))}</strong></div><div>最近事件<strong>${safe(formatDateTime(selected.last_event_at))}</strong></div><div>裝置識別碼<strong>${safe(selected.device_id)}</strong></div><div>目前固定位置<strong>${safe(formatCoordinate(fixedLocation))}</strong></div></div>
+                    <div class="node-detail-list"><div>監聽狀態<strong>${selected.is_listening === true ? '監聽中' : (selected.is_listening === false ? '已停止' : '—')}</strong></div><div>運作模式<strong>${mode === 'collection' ? '蒐集模式' : (mode === 'detection' ? '偵測模式' : '—')}</strong></div><div>目前採用位置 <span class="location-source-chip">${safe(displayLocationSource(selected))}</span><strong>${safe(formatCoordinate(location))}</strong></div><div>節點回報 GPS<strong>${safe(formatCoordinate(rawLocation))}${finite(selected.gps_accuracy_m) === null ? '' : ` · ${safe(formatMeters(selected.gps_accuracy_m))}`}</strong></div><div>電量<strong>${battery === null ? '—' : `${battery}%`}</strong></div>${selected.gateway_id ? `<div>Gateway<strong>${safe(selected.gateway_id)}</strong></div>` : ''}<div>AI 狀態<strong>${safe(selected.ai_status || '尚無回報')}</strong></div><div>後端連線<strong>${safe(selected.backend_status || '尚無回報')}</strong></div><div>最近回報<strong>${safe(formatDateTime(selected.last_seen))}</strong></div><div>最近事件<strong>${safe(formatDateTime(selected.last_event_at))}</strong></div><div>裝置識別碼<strong>${safe(selected.device_id)}</strong></div><div>目前固定位置<strong>${safe(formatCoordinate(fixedLocation))}</strong></div></div>
                     <section class="control-section"><h3 class="control-heading">自訂節點位置</h3><div class="control-row"><div class="control-copy"><span>事件融合與地圖的節點基準位置</span><strong>${fixedLocation ? `固定於 ${safe(formatCoordinate(fixedLocation))}` : '未設定；使用節點回報 GPS'}</strong></div><button class="action-button" type="button" data-edit-location>設定節點位置</button></div><div class="control-helper">${locationTokenRequired ? '儲存時請輸入授權碼。' : '點擊地圖選擇位置，確認後即可儲存。'}</div></section>
                     <section class="control-section"><h3 class="control-heading">節點控制</h3><div class="control-row"><div class="control-copy"><span>監聽</span><strong>目前狀態：${selected.is_listening === true ? '監聽中' : (selected.is_listening === false ? '已停止' : '未知')}</strong></div><button class="action-button ${startCommand === 'stop_listening' ? 'danger' : 'primary'} primary-control" type="button" data-command="${startCommand}" ${startDisabled ? 'disabled aria-disabled="true"' : ''} aria-label="向 ${safe(shortNodeId(selected.device_id))} 發送${safe(commandCopy[startCommand].label)}">${startCommand === 'stop_listening' ? '■' : '▶'} ${safe(commandCopy[startCommand].label)}</button></div>${startDisabled ? `<div class="control-helper">${safe(startDisabled)}</div>` : ''}</section>
                     <section class="control-section"><h3 class="control-heading">運作模式</h3><div class="control-row"><div class="control-copy"><span>後端記錄的節點狀態</span><strong>目前：${mode === 'collection' ? '蒐集模式' : (mode === 'detection' ? '偵測模式' : '未知')}</strong></div><div class="mode-segment" role="group" aria-label="切換節點運作模式"><button class="mode-button ${mode === 'detection' ? 'active' : ''}" type="button" data-command="set_detection_mode" ${(baseReason || mode === 'detection') ? 'disabled aria-disabled="true"' : ''}>偵測模式</button><button class="mode-button ${mode === 'collection' ? 'active' : ''}" type="button" data-command="set_collection_mode" ${(baseReason || mode === 'collection') ? 'disabled aria-disabled="true"' : ''}>蒐集模式</button></div></div>${baseReason ? `<div class="control-helper">${safe(baseReason)}</div>` : ''}</section>
@@ -2393,43 +2436,52 @@
                 return location ? {kind:'node', id:device.device_id, label:shortNodeId(device.device_id), location, online:deviceOnline(device)} : null;
             }).filter(Boolean);
             const activeTarget = window.DashboardOperationsUI?.target();
-            if (activeTarget?.position) points.push({kind:'target',id:activeTarget.id,label:'無人機估測位置',location:activeTarget.position,online:true});
             const estimate = selectedOrLatestGroup(); const estimateLocation = groupLocation(estimate);
+            if (activeTarget?.position && activeTarget.id !== groupId(estimate)) {
+                points.push({kind:'target',id:activeTarget.id,label:'無人機估測位置',location:activeTarget.position,online:true});
+            }
             if (estimate && estimateLocation) points.push({kind:'target',id:groupId(estimate),label:'UAV estimate',location:estimateLocation,online:true});
-            if (!points.length) {
+            const tracks = [...state.tracks].filter(([id, track]) => id === state.selectedTrackId || isFreshLiveTrack(track));
+            const paths = tracks.map(([id, track]) => [id, trackPath(track).slice(-200)]);
+            const positions = [...points.map(point => point.location), ...paths.flatMap(([, path]) => path)];
+            if (!positions.length) {
                 plot.innerHTML = '<div class="empty-state"><div><strong>尚無位置資料</strong>等待 node 或 event location telemetry</div></div>';
                 footer.innerHTML = '<span>0 個可定位項目</span><span>● Node　● Latest detection</span>';
                 return;
             }
-            const lats = points.map(point => point.location.lat);
-            const lngs = points.map(point => point.location.lng);
+            const lats = positions.map(position => position.lat);
+            const lngs = positions.map(position => position.lng);
             const minLat = Math.min(...lats); const maxLat = Math.max(...lats);
             const minLng = Math.min(...lngs); const maxLng = Math.max(...lngs);
-            const latSpan = maxLat - minLat || 0.001;
-            const lngSpan = maxLng - minLng || 0.001;
+            const scale = (value, min, max) => min === max ? 50 : 23 + (value - min) / (max - min) * 54;
             const fallbackNow=Date.now(),fallbackSensor=liveSensorFallbackEstimate(fallbackNow),fallbackGeometry=!freshBackendMultiNodeEvidence(fallbackNow)?fallbackSensor:null;
             const fallbackGroups=fallbackGeometry?[...state.groups.values(),fallbackGeometry]:[...state.groups.values()];
             const geometries=DashboardNodeGeometry.buildGeometries({nodes:devices,groups:fallbackGroups,events:state.events,now:fallbackNow});
             const activeFallbackNodeIds=new Set(geometries.flatMap(item=>item.deviceIds));
             plot.innerHTML = points.map(point => {
-                const left = 8 + ((point.location.lng - minLng) / lngSpan) * 84;
-                const top = 92 - ((point.location.lat - minLat) / latSpan) * 84;
+                const left = scale(point.location.lng, minLng, maxLng);
+                const top = 100 - scale(point.location.lat, minLat, maxLat);
                 const pointClass = `coordinate-point ${point.kind === 'event' ? 'event' : ''} ${point.online ? '' : 'offline'} ${point.kind==='node'&&activeFallbackNodeIds.has(point.id)?'node-alert-active':''}`;
                 const glyph = point.kind === 'target' ? droneSvg() : safe(point.kind === 'event' ? '●' : nodeShapeText(point.id));
-                return `<span class="${pointClass}" style="left:${left}%;top:${top}%" title="${safe(point.label)} · ${point.location.lat.toFixed(6)}, ${point.location.lng.toFixed(6)}">${glyph}</span><span class="coordinate-point-label" style="left:${left}%;top:${top}%">${safe(point.label)}</span>`;
+                const identity = point.kind === 'node' ? 'data-map-node' : 'data-map-estimate';
+                return `<span class="${pointClass}" ${identity}="${safe(point.id)}" style="left:${left}%;top:${top}%" title="${safe(point.label)} · ${point.location.lat.toFixed(6)}, ${point.location.lng.toFixed(6)}">${glyph}</span><span class="coordinate-point-label" style="left:${left}%;top:${top}%">${safe(point.label)}</span>`;
             }).join('');
-            const xy=p=>[8+(p.lng-minLng)/lngSpan*84,92-(p.lat-minLat)/latSpan*84];
+            const xy=p=>[scale(p.lng,minLng,maxLng),100-scale(p.lat,minLat,maxLat)];
             const geometrySvg=geometries.map(g=>{
                 const path=g.path.map(p=>xy(p).join(',')).join(' ');
                 const rings=g.participants.map(p=>{const [x,y]=xy(p.position);return `<circle cx="${x}" cy="${y}" r="3" class="node-alert-pulse"/>`;}).join('');
-                return `${g.kind==='polygon'?`<polygon points="${path}"/>`:g.kind==='line'?`<polyline points="${path}"/>`:''}${rings}`;
+                return `<g data-overlay-id="${safe(g.id)}">${g.kind==='polygon'?`<polygon points="${path}"/>`:g.kind==='line'?`<polyline points="${path}"/>`:''}${rings}</g>`;
             }).join('');
-            if(geometrySvg)plot.insertAdjacentHTML('afterbegin',`<svg class="node-alert-geometry" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="參與無人機偵測的節點連線或範圍">${geometrySvg}</svg>`);
+            const trackSvg = paths.filter(([, path]) => path.length >= 2).map(([id, path]) =>
+                `<polyline class="coordinate-track" data-coordinate-track="${safe(id)}" points="${path.map(point => xy(point).join(',')).join(' ')}"/>`
+            ).join('');
+            if (geometrySvg || trackSvg) plot.insertAdjacentHTML('afterbegin',`<svg class="node-alert-geometry" viewBox="0 0 100 100" preserveAspectRatio="none" aria-label="回報節點連線、範圍與估測軌跡">${geometrySvg}${trackSvg}</svg>`);
             footer.innerHTML = `<span>${points.length} 個可定位項目 · Lat ${minLat.toFixed(5)}–${maxLat.toFixed(5)} · Lng ${minLng.toFixed(5)}–${maxLng.toFixed(5)}</span><span>● Node　● Latest detection</span>`;
         }
         function liveDroneSensorEvidence(now=Date.now()) {
             const byDevice=new Map(),devices=new Map(canonicalDevices().map(device=>[String(device.device_id),device]));
             for(const event of state.events){
+                if(event.gateway_group_id || event.gateway_update)continue;
                 if(!['drone','aircraft'].includes(String(classLabel(event)||'').toLowerCase()))continue;
                 const time=eventTime(event),id=String(event?.device_id||'');
                 if(!id || !Number.isFinite(time) || now-time < -2000 || now-time > 15000)continue;
@@ -2834,7 +2886,10 @@
                 upsertDevice({...data, ...(data.device || {}), device_id:data.device_id || data.device?.device_id, last_event_id:event.event_id, last_event_at:event.timestamp || event.created_at, status:'event'});
                 state.lastUpdate = new Date();
                 if (data.gateway_update) {
-                    if (!refinement) renderLiveDetection();
+                    if (!refinement) {
+                        renderLiveDetection();
+                        renderGatewayAlert();
+                    }
                     scheduleGatewayRender();
                 } else renderAll();
             } else if (['location_update','node_connected','node_heartbeat','node_live_update','node_disconnected','device_location_updated'].includes(data.type)) {
@@ -2851,7 +2906,13 @@
                 if (data.device_id) removeNodeFromDashboard(data.device_id);
             } else if (data.type === 'event_group') {
                 const groupReceivedAt=state.runtime?.critical_path_diagnostics_enabled === true?performance.now():null;
-                const group = data.group || data; const id = groupId(group); if (id) state.groups.set(id, group); state.lastUpdate = new Date();
+                const group = data.group || data;
+                const id = groupId(group);
+                if (id) {
+                    state.groups.set(id, group);
+                    state.snapshotGroupUpdates?.set(id, group);
+                }
+                state.lastUpdate = new Date();
                 if (data.gateway_update) scheduleGatewayRender();
                 else {
                     renderOverview(); renderTracksView(); renderMap();
@@ -2859,7 +2920,13 @@
                     renderCommandBar();
                 }
             } else if (data.type === 'track_update') {
-                const track = data.track || data; const id = trackId(track); if (id) state.tracks.set(id, track); state.lastUpdate = new Date();
+                const track = data.track || data;
+                const id = trackId(track);
+                if (id) {
+                    state.tracks.set(id, track);
+                    state.snapshotTrackUpdates?.set(id, track);
+                }
+                state.lastUpdate = new Date();
                 if (data.gateway_update) scheduleGatewayRender();
                 else { renderOverview(); renderMotion(); renderTracksView(); renderMap(); renderCommandBar(); }
             } else if (data.type === 'device_command_created') {

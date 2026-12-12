@@ -583,6 +583,8 @@ async def safe_dashboard_broadcast(message: dict, context: str = "dashboard") ->
         trace = critical_trace()
         if trace is not None and message.get("type") in {"event_group", "track_update"}:
             message = {**message, "critical_path": {"event_id": trace["event_id"]}}
+        if "gateway_latency" in message:
+            message = {**message, "gateway_latency": {**message["gateway_latency"], "sent_mono": monotonic()}}
         await dashboard_manager.broadcast(message)
     except Exception:
         logger.exception(
@@ -10122,6 +10124,8 @@ def process_gateway_report(job, cursor):
                     metrics["localization_sql_io_ms"] = profile.get("sql_io_ms", 0) - sql_before
                 if localization_package is not None:
                     metrics["received_to_localization_ms"] = max(0, utc_wall_time_ms() - job.received_at_ms)
+                    if profile is not None:
+                        metrics["localization_done_mono"] = monotonic()
                 if live_alert:
                     stage = monotonic()
                     sql_before = profile.get("sql_io_ms", 0) if profile is not None else 0
@@ -11564,6 +11568,15 @@ def list_events(limit: int = Query(default=20, ge=1, le=100)):
             exc=exc,
             collection_key="events",
         )
+
+    if events and gateway_cloud_enabled() and use_postgres():
+        try:
+            gateway_groups = gateway_cloud_store.event_groups([event["event_id"] for event in events])
+            for event in events:
+                if group_id := gateway_groups.get(event["event_id"]):
+                    event["gateway_group_id"] = group_id
+        except PostgresError:
+            logger.warning("Gateway event group association unavailable")
 
     return {
         "status": "success",

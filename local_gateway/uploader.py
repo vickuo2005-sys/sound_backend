@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import os
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -66,6 +68,10 @@ async def upload(
     client: httpx.AsyncClient, settings: Settings, batch_json: str
 ) -> tuple[UploadResult, int]:
     started = monotonic()
+    if os.getenv("GATEWAY_LATENCY_DIAGNOSTICS", "").lower() == "true":
+        logging.getLogger("uvicorn.error.gateway_latency").info(
+            "Gateway upload digest=%s started_mono=%.9f", batch_digest(batch_json), started,
+        )
     try:
         response = await asyncio.wait_for(
             client.post(

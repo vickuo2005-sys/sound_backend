@@ -395,6 +395,9 @@
                 // the old event-based behavior during migration. A node that supports
                 // realtime state is never revived by historical event freshness.
                 for(const event of state.events){
+                    // Gateway observations use backend membership, even if two
+                    // independent single-node alerts arrive in the same frame.
+                    if(event.gateway_group_id || event.gateway_update)continue;
                     const id=String(event?.device_id||'');
                     if(!id||byDevice.has(id))continue;
                     const device=devices.get(id),realtime=realtimeDetectionState(device,now);

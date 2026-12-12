@@ -23,6 +23,7 @@ function harness(initial = []) {
         eventTime: e => Date.parse(e.timestamp), trackId: t => String(t.id), groupId: g => String(g.id),
         fetchJson: url => new Promise((resolve, reject) => pending.push({url, resolve, reject})),
         renderAll() {}, showToast() {},
+        performance, scheduleGatewayRender() {},
     });
     ['normalizeEvent', 'upsertEvent', 'upsertDevice', 'refreshSnapshot', 'handleWebSocketMessage']
         .forEach(name => include(context, name));
@@ -58,6 +59,26 @@ const ids = h => Array.from(h.state.events, e => e.event_id);
     h.pending.slice(count).forEach(p => respond(p, [event('server', 4)]));
     await next;
     assert.deepEqual(ids(h), ['server']);
+
+    const reconnect = harness();
+    const outdated = reconnect.context.refreshSnapshot('periodic');
+    await reconnect.context.refreshSnapshot('reconnect');
+    reconnect.context.handleWebSocketMessage({
+        type: 'event_group', gateway_update: true, group: {id: 'group', reporting_node_count: 2},
+    });
+    reconnect.context.handleWebSocketMessage({
+        type: 'track_update', gateway_update: true, track: {id: 'track', recent_points: [1, 2]},
+    });
+    const firstBatch = reconnect.pending.slice();
+    firstBatch.forEach(p => respond(p, []));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(reconnect.state.groups.get('group').reporting_node_count, 2);
+    assert.deepEqual(reconnect.state.tracks.get('track').recent_points, [1, 2]);
+    const secondBatch = reconnect.pending.slice(firstBatch.length);
+    assert.equal(secondBatch.length, firstBatch.length, 'Reconnect must request a snapshot after the in-flight one');
+    secondBatch.forEach(p => respond(p, [event('during-disconnect', 5)]));
+    await outdated;
+    assert.deepEqual(ids(reconnect), ['during-disconnect']);
 
     const update = harness([event('same', 1, {audio_path: 'old.mp3'})]);
     const updating = update.context.refreshSnapshot();

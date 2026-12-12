@@ -181,6 +181,7 @@ tbody tr:focus-visible { outline-offset: -3px; }
 .coordinate-point.offline.node-alert-active { background:#475569; border-color:#f8fafc; color:#f8fafc; animation:none; }
 .node-alert-geometry polygon { fill: #f9731620; stroke: #f97316; stroke-width: 3; vector-effect: non-scaling-stroke; }
 .node-alert-geometry polyline { fill: none; stroke: #f97316; stroke-width: 5; vector-effect: non-scaling-stroke; }
+.node-alert-geometry .coordinate-track { stroke: #67e8f9; stroke-width: 3; }
 .node-alert-geometry .node-alert-pulse { fill: #f973161a; stroke: #f97316; stroke-width: 3; vector-effect: non-scaling-stroke; transform-box:fill-box; transform-origin:center; animation:node-alert-ripple 1.25s ease-out infinite; }
 @keyframes node-alert-bounce { 0%, 100% { transform:translate(-50%,-50%) scale(1); } 50% { transform:translate(-50%,-50%) scale(1.08); } }
 @keyframes node-alert-ripple { 0% { opacity:.9; transform:scale(.86); } 100% { opacity:0; transform:scale(1.9); } }
