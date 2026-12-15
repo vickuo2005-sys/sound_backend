@@ -621,10 +621,57 @@ def workload(lab, nodes, pool, page, case, episodes):
     return result
 
 
+def verify_event_history(lab, nodes, pool, page, result, case, shots):
+    episodes = result["episodes"]
+    expected = {event["payload"]["event_id"]: episode["group"]
+                for episode in episodes.values() for event in episode["events"]}
+    # Put two later observations ahead of the timed workload to move entries
+    # off the latest page. They must not contribute to the timing samples.
+    filler = [node.generate(f"{case}-history-page", label="aircraft") for node in nodes]
+    for task in [pool.submit(node.send, item) for node, item in zip(nodes, filler)]:
+        task.result()
+    lab.processed(2 * len(episodes) + len(filler))
+
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("probe.open === 1")
+    page.locator('.nav-button[data-view-target="events"]').click()
+    rows = page.locator("#allEventsBody tr[data-event-id]")
+    seen = dict(rows.evaluate_all("rows => rows.map(row => [row.dataset.eventId, row.dataset.gatewayGroup])"))
+    assert rows.count() == len(seen), "Duplicate event ID on the latest page"
+    latest_count = len(expected.keys() & seen.keys())
+    pages = 1
+    if len(expected) > latest_count:
+        older = page.locator("#olderEventsButton")
+        while len(expected.keys() & seen.keys()) < len(expected):
+            with page.expect_response(lambda response: "before_id=" in response.url) as response:
+                older.click()
+            received = response.value.json()["events"]
+            assert received, "Event history ended before all measured rows were found"
+            page.wait_for_function("""id => Array.from(document.querySelectorAll('#allEventsBody tr'))
+                .some(row => row.dataset.eventId === id)""", arg=received[0]["event_id"])
+            older_rows = dict(rows.evaluate_all("rows => rows.map(row => [row.dataset.eventId, row.dataset.gatewayGroup])"))
+            assert len(older_rows) == len(received) and not (seen.keys() & older_rows.keys())
+            seen.update(older_rows)
+            pages += 1
+        rows.first.click()
+        page.locator("#eventDetail .raw-ids").get_by_text("融合群組", exact=False).wait_for()
+        shot(page, shots, f"09-{case}-event-history")
+        page.locator("#latestEventsButton").click()
+        assert rows.count() == 100
+
+    for episode in episodes.values():
+        episode["history_view"] = all(seen.get(event["payload"]["event_id"]) == episode["group"]
+                                      for event in episode["events"])
+    result["counts"].update(history_groups=sum(episode["history_view"] for episode in episodes.values()),
+                            history_events=sum(seen.get(event) == group for event, group in expected.items()),
+                            history_pages=pages)
+    assert result["counts"]["history_groups"] == len(episodes)
+
+
 def write_csv(path, cases):
     keys = ["case", "episode", "event_ids", "node_ids", "expected_events", "received_events", "group", "fusion_exact",
             "segment_correct", "dashboard_alert", "dashboard_segment", "dash_localization_ws",
-            "alert_ws_count", "full_segment_ws_count", "result"]
+            "alert_ws_count", "full_segment_ws_count", "history_view", "result"]
     with path.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.DictWriter(stream, keys)
         writer.writeheader()
@@ -693,6 +740,7 @@ def main():
                         case_result = unrelated(lab, nodes, pool, page, shots)
                     else:
                         case_result = workload(lab, nodes, pool, page, name, args.episodes)
+                        verify_event_history(lab, nodes, pool, page, case_result, name, shots)
                 case_result["javascript_errors"] = errors
                 summary["cases"][name] = case_result
                 (args.output / "dual-node-latency-results.json").write_text(

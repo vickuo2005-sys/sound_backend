@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from io import StringIO
 from time import monotonic, sleep, perf_counter
 from services.realtime_latency import bridge as phase3d_bridge, BOOT_ID as PHASE3D_BOOT_ID
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 from urllib.parse import quote, urlsplit
 
 from fastapi import (
@@ -3376,8 +3376,9 @@ def update_event_tdoa_clip(
         connection.commit()
 
 
-def list_recent_events(limit: int = 50) -> list[dict]:
+def list_recent_events(limit: int = 50, *, before_id: int | None = None) -> list[dict]:
     safe_limit = max(1, min(int(limit or 50), 100))
+    params = (safe_limit,) if before_id is None else (before_id, safe_limit)
 
     if use_postgres():
         connection = get_postgres_connection()
@@ -3385,14 +3386,16 @@ def list_recent_events(limit: int = 50) -> list[dict]:
             with connection:
                 with connection.cursor() as cursor:
                     columns = event_select_clause(cursor=cursor)
+                    before = "" if before_id is None else "WHERE id < %s"
                     cursor.execute(
                         f"""
                         SELECT {columns}
                         FROM events
+                        {before}
                         ORDER BY id DESC
                         LIMIT %s
                         """,
-                        (safe_limit,),
+                        params,
                     )
                     rows = [dict(row) for row in cursor.fetchall()]
         finally:
@@ -3401,14 +3404,16 @@ def list_recent_events(limit: int = 50) -> list[dict]:
 
     with get_sqlite_connection() as connection:
         columns = event_select_clause(sqlite_connection=connection)
+        before = "" if before_id is None else "WHERE id < ?"
         rows = connection.execute(
             f"""
             SELECT {columns}
             FROM events
+            {before}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (safe_limit,),
+            params,
         ).fetchall()
 
     return enrich_event_location_rows([dict(row) for row in rows])
@@ -11556,11 +11561,16 @@ async def localization_result_track(result_id: str):
 
 
 @app.get("/events")
-def list_events(limit: int = Query(default=20, ge=1, le=100)):
+def list_events(
+    limit: int = Query(default=20, ge=1, le=100),
+    before_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+):
     try:
+        page = (list_recent_events(limit=limit) if before_id is None
+                else list_recent_events(limit=limit, before_id=before_id))
         events = [
             serialize_event_for_dashboard(with_realtime_alert_timing(event))
-            for event in list_recent_events(limit=limit)
+            for event in page
         ]
     except Exception as exc:
         return degraded_read_payload(
@@ -11582,6 +11592,7 @@ def list_events(limit: int = Query(default=20, ge=1, le=100)):
         "status": "success",
         "count": len(events),
         "events": events,
+        "next_before_id": events[-1].get("id") if len(events) == limit else None,
     }
 
 

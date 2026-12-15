@@ -764,6 +764,9 @@
                     <select id="classFilter" class="select-control" aria-label="分類篩選"><option value="all">所有分類</option><option>Airplane</option><option>Car</option><option>Drone</option><option>Electric_saw</option><option>Rainfall</option><option value="legacy">Legacy</option></select>
                     <select id="nodeFilter" class="select-control" aria-label="節點篩選"><option value="all">所有節點</option></select>
                     <select id="timeFilter" class="select-control" aria-label="時間範圍"><option value="all">所有時間</option><option value="1">最近 1 小時</option><option value="24">最近 24 小時</option><option value="168">最近 7 天</option></select>
+                    <button id="olderEventsButton" class="ghost-button" type="button" disabled>較早入庫</button>
+                    <button id="latestEventsButton" class="ghost-button" type="button" disabled>回到最新</button>
+                    <span id="eventHistoryStatus" class="muted" role="status"></span>
                 </div>
                 <div class="event-browser">
                     <article class="card"><div class="table-wrap"><table><thead><tr><th>時間</th><th>節點</th><th>分類</th><th>信心度</th><th>上傳狀態</th></tr></thead><tbody id="allEventsBody"><tr><td colspan="5" class="table-empty">載入中…</td></tr></tbody></table></div></article>
@@ -889,6 +892,7 @@
             selectedEventId: null, selectedNodeId: 'node_A01', selectedGroupId: null, selectedTrackId: null,
             commands: new Map(), confirmAction: null, locationEditDeviceId: null, locationBusy: false, locationClearArmed: false,
             targetFilter: 'all', classFilter: 'all', nodeFilter: 'all', timeFilter: 'all',
+            latestEventsCursor: null, olderEventsPage: null, olderEventsLoading: false,
             browserMessageLatencySamples: []
         };
         const nodeAlertRenderer = DashboardNodeGeometry.createRenderer();
@@ -1491,6 +1495,7 @@
                 // was pending. Apply those messages last, once per event ID.
                 eventUpdates.forEach((update, id) => merged.set(id, {...(merged.get(id) || current.get(id)), ...update}));
                 state.events = [...merged.values()].sort((a,b) => eventTime(b)-eventTime(a)).slice(0,200);
+                state.latestEventsCursor = eventsResult.value.next_before_id ?? null;
                 state.eventsAt = Date.now();
                 state.latestDetectionOrder = state.events.length ? eventTime(state.events[0]) : -Infinity;
             }
@@ -1737,7 +1742,7 @@
             const location = eventLocation(event);
             const targetClass = isTarget(event) ? 'target-row' : '';
             if (detailed) {
-                return `<tr class="${targetClass}" data-event-id="${safe(event.event_id)}" tabindex="0"><td>${safe(formatDateTime(event.timestamp || event.created_at))}</td><td>${safe(shortNodeId(event.device_id))}</td><td><div class="class-cell"><span class="class-glyph">${classIcon(event)}</span><span>${safe(classLabel(event))}<br><small class="muted">${safe(classNameZh(event))}</small></span></div></td><td>${formatPercent(modelScore(event))}</td><td>${safe(event.last_upload_status || event.audio_encoding_status || '—')}</td></tr>`;
+                return `<tr class="${targetClass}" data-event-id="${safe(event.event_id)}" data-gateway-group="${safe(event.gateway_group_id || '')}" tabindex="0"><td>${safe(formatDateTime(event.timestamp || event.created_at))}</td><td>${safe(shortNodeId(event.device_id))}</td><td><div class="class-cell"><span class="class-glyph">${classIcon(event)}</span><span>${safe(classLabel(event))}<br><small class="muted">${safe(classNameZh(event))}</small></span></div></td><td>${formatPercent(modelScore(event))}</td><td>${safe(event.last_upload_status || event.audio_encoding_status || '—')}</td></tr>`;
             }
             return `<tr class="${targetClass}" data-event-id="${safe(event.event_id)}" tabindex="0"><td>${safe(formatDateTime(event.timestamp || event.created_at))}</td><td>${safe(shortNodeId(event.device_id))}</td><td><div class="class-cell"><span class="class-glyph">${classIcon(event)}</span><span>${safe(classLabel(event))}</span></div></td><td>${formatPercent(modelScore(event))}</td><td>${formatNumber(event.duration_s,1,' s')}</td><td>${safe(audio.text)}</td><td>${location ? `${location.lat.toFixed(5)}, ${location.lng.toFixed(5)}` : '—'}</td></tr>`;
         }
@@ -1755,10 +1760,41 @@
             bindEventRows(body);
         }
 
+        function historyCursor() {
+            return state.olderEventsPage ? state.olderEventsPage.next : state.latestEventsCursor;
+        }
+        async function loadOlderEvents() {
+            const before = historyCursor();
+            if (!before || state.olderEventsLoading) return;
+            state.olderEventsLoading = true;
+            renderEventsView();
+            try {
+                const page = await fetchJson(`/events?limit=100&before_id=${encodeURIComponent(before)}`);
+                if (!Array.isArray(page.events)) throw new Error('Invalid events page');
+                if (page.events.length) {
+                    state.olderEventsPage = {
+                        events: page.events.map(normalizeEvent).sort((a,b) => eventTime(b)-eventTime(a)),
+                        next: page.next_before_id ?? null
+                    };
+                } else if (state.olderEventsPage) {
+                    state.olderEventsPage.next = null;
+                } else if (state.latestEventsCursor === before) {
+                    state.latestEventsCursor = null;
+                }
+            } catch (_) {
+                showToast('無法載入較早的事件紀錄，請重試');
+            } finally {
+                state.olderEventsLoading = false;
+                renderEventsView();
+            }
+        }
+        function displayedEvents() {
+            return state.olderEventsPage?.events ?? state.events;
+        }
         function filteredEvents() {
             const hours = state.timeFilter === 'all' ? null : Number(state.timeFilter);
             const cutoff = hours ? Date.now() - hours * 3600000 : null;
-            return state.events.filter(event => {
+            return displayedEvents().filter(event => {
                 const target = isTarget(event);
                 if (state.targetFilter === 'target' && !target) return false;
                 if (state.targetFilter === 'other' && target) return false;
@@ -1771,6 +1807,11 @@
             });
         }
         function renderEventsView() {
+            document.getElementById('olderEventsButton').disabled = state.olderEventsLoading || !historyCursor();
+            document.getElementById('latestEventsButton').disabled = state.olderEventsLoading || !state.olderEventsPage;
+            const status = document.getElementById('eventHistoryStatus');
+            const text = state.olderEventsLoading ? '讀取中…' : state.olderEventsPage ? '歷史紀錄 · 篩選套用於此頁' : '';
+            if (status.textContent !== text) status.textContent = text;
             const nodeFilter = document.getElementById('nodeFilter');
             const previous = nodeFilter.value;
             nodeFilter.innerHTML = '<option value="all">所有節點</option>' + reportedDevices().map(device => `<option value="${safe(device.device_id)}">${safe(shortNodeId(device.device_id))}</option>`).join('');
@@ -1782,13 +1823,16 @@
             if (state.selectedEventId) renderEventDetail();
         }
         function selectEvent(eventId) {
+            if (state.olderEventsPage && state.events.some(event => event.event_id === eventId)
+                && !displayedEvents().some(event => event.event_id === eventId)) state.olderEventsPage = null;
             state.selectedEventId = eventId;
             switchView('events'); renderEventDetail();
-            const event = state.events.find(item => item.event_id === eventId);
+            const event = displayedEvents().find(item => item.event_id === eventId);
             focusEventOnMap(event);
         }
         function renderEventDetail() {
-            const event = state.events.find(item => item.event_id === state.selectedEventId);
+            const event = displayedEvents().find(item => item.event_id === state.selectedEventId)
+                ?? state.events.find(item => item.event_id === state.selectedEventId);
             const detail = document.getElementById('eventDetail');
             if (!event) { audioEvidenceView?.dispose(); audioEvidenceView=null; audioEvidenceKey=null; document.getElementById('audioEvidence').hidden=true; eventDetailSignature = null; detail.innerHTML = '<div class="empty-state"><div><strong>事件不存在</strong>資料可能已更新</div></div>'; return; }
             const classification = classificationOf(event);
@@ -1805,7 +1849,7 @@
                 <div class="detail-item"><span>回報節點</span><strong>${safe(event.device_id || '—')}</strong></div>
                 <div class="detail-item detail-wide"><span>訊號</span><strong>RMS ${formatNumber(event.rms_peak,3)} / Peak ${formatNumber(event.peak_db,1,' dB')}</strong></div>
             </div><section id="eventContext" class="event-context" aria-label="事件背景與資料品質"></section><div class="detail-grid event-context">
-                <div class="detail-item detail-wide raw-ids"><span>事件識別資料</span><strong>event_id: ${safe(event.event_id || '—')}<br>db_id: ${safe(event.id || '—')}<br>schema: ${safe(classification?.schema_version || 'legacy')}</strong></div>
+                <div class="detail-item detail-wide raw-ids"><span>事件識別資料</span><strong>event_id: ${safe(event.event_id || '—')}<br>db_id: ${safe(event.id || '—')}<br>schema: ${safe(classification?.schema_version || 'legacy')}${event.gateway_group_id ? `<br>融合群組 ${safe(event.gateway_group_id)}` : ''}</strong></div>
             </div>`;
             const evidenceKey=JSON.stringify([event.event_id,event.audio_path,event.audio_format,audio]);
             if (audioEvidenceKey !== evidenceKey) {
@@ -2793,7 +2837,8 @@
         function focusEventOnMap(event) { const location = eventLocation(event); if (map && location) { map.panTo(location); map.setZoom(Math.max(map.getZoom() || 12, 16)); } }
 
         function renderAll() {
-            renderCommandBar(); renderMetrics(); renderLiveDetection(); renderRecentEvents(); renderNodeStatus(); renderNodesView(); renderHealth(); renderMotion(); renderEventsView(); renderTracksView(); renderMap();
+            renderCommandBar(); renderMetrics(); renderLiveDetection(); renderRecentEvents(); renderNodeStatus(); renderNodesView(); renderHealth(); renderMotion(); renderTracksView(); renderMap();
+            if (document.getElementById('view-events').classList.contains('active')) renderEventsView();
         }
 
         function connectWebSocket() {
@@ -2955,6 +3000,11 @@
         document.getElementById('classFilter').addEventListener('change', event => { state.classFilter = event.target.value; renderEventsView(); });
         document.getElementById('nodeFilter').addEventListener('change', event => { state.nodeFilter = event.target.value; renderEventsView(); });
         document.getElementById('timeFilter').addEventListener('change', event => { state.timeFilter = event.target.value; renderEventsView(); });
+        document.getElementById('olderEventsButton').addEventListener('click', loadOlderEvents);
+        document.getElementById('latestEventsButton').addEventListener('click', () => {
+            state.olderEventsPage = null;
+            renderEventsView();
+        });
         document.getElementById('fitMapButton').addEventListener('click', fitMap);
         if (dashboardSimulationEnabled) {
             document.getElementById('simulationOpenButton')?.addEventListener('click', enterSimulationMode);
