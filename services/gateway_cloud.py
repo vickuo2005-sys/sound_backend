@@ -236,7 +236,7 @@ class GatewayCloudStore:
             )
         return len(inserted)
 
-    def process_ready(self, process, chunk_size: int):
+    def process_ready(self, process, chunk_size: int, *, drain_backlog: bool = False):
         """Preserve event order and isolate each job with a savepoint inside a bounded commit."""
         results = []
         with closing(self.connect()) as db, db, db.cursor() as cursor:
@@ -249,7 +249,14 @@ class GatewayCloudStore:
                 (utc_ms(), chunk_size),
             )
             rows = cursor.fetchall()
-            deadline = monotonic() + 0.025
+            # Keep the first commit quick after idle. When another full batch is
+            # ready, two ordered reports can share the claim and commit overhead.
+            if drain_backlog and chunk_size > 1 and len(rows) == chunk_size:
+                rows = rows[:2]
+                budget = 0.100
+            else:
+                budget = 0.025
+            deadline = monotonic() + budget
             for row in rows:
                 result = self._process_job(db, cursor, process, row)
                 if not result.get("retry"):
@@ -450,9 +457,9 @@ class GatewayCloud:
         except PostgresError:
             raise HTTPException(503, "Gateway storage unavailable") from None
 
-    def process_ready(self):
+    def process_ready(self, *, drain_backlog: bool = False):
         with self.processing_lock:
-            return self.store.process_ready(self.process, self.chunk_size)
+            return self.store.process_ready(self.process, self.chunk_size, drain_backlog=drain_backlog)
 
     async def publish(self, queue):
         while True:
@@ -477,19 +484,22 @@ class GatewayCloud:
         # worker on websocket I/O. A reconnect still uses the durable REST snapshot.
         queue = asyncio.Queue(maxsize=64)
         publisher = asyncio.create_task(self.publish(queue))
+        drain_backlog = False
         try:
             while True:
                 self.wakeup.clear()
                 if not self.paused():
                     try:
-                        results, had_jobs = await asyncio.to_thread(self.process_ready)
+                        results, had_jobs = await asyncio.to_thread(self.process_ready, drain_backlog=drain_backlog)
                         for result in results:
                             result["publish_queued"] = monotonic()
                             await queue.put(result)
                         if had_jobs:
+                            drain_backlog = True
                             continue
                     except (PostgresError, HTTPException):
                         logger.warning("Gateway worker database temporarily unavailable")
+                drain_backlog = False
                 try:
                     await asyncio.wait_for(self.wakeup.wait(), 0.25)
                 except TimeoutError:

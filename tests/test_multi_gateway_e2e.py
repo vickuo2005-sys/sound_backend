@@ -22,9 +22,11 @@ import httpx
 import psycopg2
 import pytest
 from psycopg2 import sql
+from psycopg2.extras import RealDictCursor
 
-from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, SCHEMA_VERSION, batch_digest, utc_ms
+from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, SCHEMA_VERSION, GatewayBatch, batch_digest, utc_ms
 from local_gateway.smoke import stop_process
+from services.gateway_cloud import GatewayCloudStore
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = ROOT / "migrations/v7_0_multi_gateway_ingestion.sql"
@@ -408,6 +410,50 @@ def test_failed_derived_write_rolls_back_and_retries_durable_report(lab):
     assert run_sql(lab.dsn, "SELECT count(*) FROM gateway_cloud_reports WHERE processing_result='fused_historical'") == [(3,)]
     history = next(g for g in lab.groups() if g["node_count"] == 3)
     assert history["region_geojson"]["type"] == "Polygon" and history["is_live_alert"] is False
+
+
+def test_backlog_commit_keeps_success_when_next_report_fails(lab_db, monkeypatch):
+    monkeypatch.setattr("services.gateway_cloud.monotonic", lambda: 1.0)
+    store = GatewayCloudStore(lambda: psycopg2.connect(lab_db, cursor_factory=RealDictCursor))
+    now = utc_ms()
+    reports = [report(1, f"savepoint-{index}", now + index) for index in range(4)]
+    ids = [item["event_id"] for item in reports]
+    batch = GatewayBatch(gateway_id="gateway-A", schema_version=SCHEMA_VERSION, reports=reports)
+    assert store.admit(batch)["accepted_reports"] == 4
+    run_sql(lab_db, """
+        CREATE FUNCTION fail_second_report() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF NEW.payload->>'event_id' = 'savepoint-1-1' THEN
+                RAISE EXCEPTION 'injected second report failure';
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        CREATE TRIGGER fail_second_report BEFORE UPDATE OF processed_at_ms
+        ON gateway_cloud_reports FOR EACH ROW EXECUTE FUNCTION fail_second_report();
+    """)
+
+    def process(job, cursor):
+        event_id = job.report.event_id
+        cursor.execute("INSERT INTO gateway_cloud_gateways VALUES (%s, %s, %s)", (event_id, now, now))
+        return {"outcome": "event_saved", "canonical_event_id": event_id, "metrics": {}}
+
+    results, had_jobs = store.process_ready(process, 4, drain_backlog=True)
+    assert had_jobs
+    assert [result["canonical_event_id"] for result in results] == [ids[0]]
+    assert run_sql(lab_db, """
+        SELECT payload->>'event_id', processed_at_ms IS NOT NULL, attempts
+        FROM gateway_cloud_reports ORDER BY sort_time_ms
+    """) == [(ids[0], True, 0), (ids[1], False, 1), (ids[2], False, 0), (ids[3], False, 0)]
+    assert run_sql(lab_db, "SELECT gateway_id FROM gateway_cloud_gateways ORDER BY gateway_id") == [
+        ("gateway-A",), (ids[0],),
+    ]
+    run_sql(lab_db, """
+        DROP TRIGGER fail_second_report ON gateway_cloud_reports;
+        UPDATE gateway_cloud_reports SET next_attempt_at_ms=0 WHERE processed_at_ms IS NULL;
+    """)
+    store.process_ready(process, 4, drain_backlog=True)
+    assert run_sql(lab_db, "SELECT count(*) FROM gateway_cloud_reports WHERE processed_at_ms IS NOT NULL") == [(4,)]
 
 
 def test_database_write_stall_never_yields_early_cloud_ack(lab):
