@@ -285,12 +285,12 @@ class GatewayCloudStore:
                 """
                 UPDATE gateway_cloud_reports SET processed_at_ms=%s, canonical_event_id=%s,
                     processing_result=%s, metrics=%s, last_error=NULL
-                WHERE id=%s
+                WHERE id=%s;
+                RELEASE SAVEPOINT gateway_job
                 """,
                 (utc_ms(), result.get("canonical_event_id"), result["outcome"],
                  Json(result["metrics"]), job.id),
             )
-            cursor.execute("RELEASE SAVEPOINT gateway_job")
             return result
         except Exception as error:
             cursor.execute("ROLLBACK TO SAVEPOINT gateway_job")

@@ -717,10 +717,7 @@ def update_group_rollup(
     is_postgres: bool,
     mark_active: bool = False,
 ) -> dict:
-    execute(
-        cursor,
-        is_postgres,
-        """
+    rollup_query = """
         SELECT
             MIN(event_timestamp) AS first_event_time,
             MAX(event_timestamp) AS last_event_time,
@@ -728,39 +725,54 @@ def update_group_rollup(
         FROM event_group_observations
         WHERE group_id = %s
           AND COALESCE(observation_kind, 'target_estimate') = %s
-        """,
-        (group_id, FUSION_KIND),
-    )
-    rollup = fetchone_dict(cursor) or {}
-    now = datetime.now(timezone.utc)
+    """
     status_sql = ", status = %s" if mark_active else ""
-    params: list[Any] = [
-        rollup.get("first_event_time"),
-        rollup.get("last_event_time"),
-        rollup.get("first_event_time"),
-        rollup.get("last_event_time"),
-        int(rollup.get("node_count") or 0),
-        db_time(now, is_postgres),
-    ]
-    if mark_active:
-        params.append(ACTIVE_STATUS)
-    params.append(group_id)
-    execute(
-        cursor,
-        is_postgres,
-        f"""
-        UPDATE event_groups
-        SET first_event_time = %s,
-            last_event_time = %s,
-            start_time = %s,
-            end_time = %s,
-            node_count = %s,
-            updated_at = %s
-            {status_sql}
-        WHERE id = %s
-        """,
-        tuple(params),
-    )
+    status_params = (ACTIVE_STATUS,) if mark_active else ()
+    if is_postgres:
+        cursor.execute(
+            f"""
+            WITH rollup AS ({rollup_query})
+            UPDATE event_groups
+            SET first_event_time = rollup.first_event_time,
+                last_event_time = rollup.last_event_time,
+                start_time = rollup.first_event_time,
+                end_time = rollup.last_event_time,
+                node_count = rollup.node_count,
+                updated_at = %s
+                {status_sql}
+            FROM rollup
+            WHERE id = %s
+            """,
+            (group_id, FUSION_KIND, db_time(datetime.now(timezone.utc), True), *status_params, group_id),
+        )
+    else:
+        execute(cursor, False, rollup_query, (group_id, FUSION_KIND))
+        rollup = fetchone_dict(cursor) or {}
+        execute(
+            cursor,
+            False,
+            f"""
+            UPDATE event_groups
+            SET first_event_time = %s,
+                last_event_time = %s,
+                start_time = %s,
+                end_time = %s,
+                node_count = %s,
+                updated_at = %s
+                {status_sql}
+            WHERE id = %s
+            """,
+            (
+                rollup.get("first_event_time"),
+                rollup.get("last_event_time"),
+                rollup.get("first_event_time"),
+                rollup.get("last_event_time"),
+                int(rollup.get("node_count") or 0),
+                db_time(datetime.now(timezone.utc), False),
+                *status_params,
+                group_id,
+            ),
+        )
     region = update_group_region(cursor, group_id, is_postgres, return_group_row=True)
     row = region.pop("_persisted_group_row", None)
     if row is None:
@@ -884,13 +896,13 @@ def merge_nearby_groups(
     is_postgres: bool,
     merge_gap_seconds: float = DEFAULT_GROUP_MERGE_SECONDS,
     max_episode_span_seconds: float = MAX_EPISODE_SPAN_SECONDS,
+    *,
+    target_group: Optional[dict] = None,
 ) -> list[str]:
     merged_ids: list[str] = []
-    while True:
+    if target_group is None:
         target_group = load_group_row(cursor, group_id, is_postgres)
-        if not target_group:
-            return merged_ids
-
+    while target_group:
         source_group = find_mergeable_group(
             cursor=cursor,
             target_group=target_group,
@@ -912,7 +924,8 @@ def merge_nearby_groups(
             is_postgres=is_postgres,
         )
         merged_ids.append(source_group_id)
-        update_group_rollup(cursor, group_id, is_postgres, mark_active=True)
+        target_group = update_group_rollup(cursor, group_id, is_postgres, mark_active=True)
+    return merged_ids
 
 
 def group_region_observations(cursor: Any, group_id: str, is_postgres: bool) -> list[dict]:
@@ -1593,6 +1606,7 @@ def process_event(
             group_id=group["id"],
             label=label,
             is_postgres=is_postgres,
+            target_group=updated_group,
         )
         measure("fusion_compute", started)
         if merged_group_ids:
