@@ -63,4 +63,28 @@ CREATE TABLE IF NOT EXISTS gateway_cloud_nodes (
     timestamp_ms BIGINT NOT NULL
 );
 
+-- Supabase grants newly created public tables and sequences to API roles by
+-- default. Gateway intake is accessed by the application's database role only.
+-- Restrict these six new tables without changing existing application grants.
+REVOKE ALL ON TABLE gateway_cloud_gateways, gateway_cloud_batches,
+    gateway_cloud_reports, gateway_cloud_report_sources, gateway_cloud_node_routes,
+    gateway_cloud_nodes FROM PUBLIC;
+REVOKE ALL ON SEQUENCE gateway_cloud_reports_id_seq FROM PUBLIC;
+
+DO $$
+DECLARE
+    api_role TEXT;
+BEGIN
+    FOREACH api_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = api_role) THEN
+            EXECUTE format(
+                'REVOKE ALL ON TABLE gateway_cloud_gateways, gateway_cloud_batches,
+                 gateway_cloud_reports, gateway_cloud_report_sources, gateway_cloud_node_routes,
+                 gateway_cloud_nodes FROM %I', api_role);
+            EXECUTE format('REVOKE ALL ON SEQUENCE gateway_cloud_reports_id_seq FROM %I', api_role);
+        END IF;
+    END LOOP;
+END
+$$;
+
 COMMIT;
