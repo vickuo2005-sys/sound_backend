@@ -64,8 +64,12 @@ class Settings:
     retry_base: float = 1.0
     retry_max: float = 60.0
     event_coalesce_ms: int | None = None
+    udp_host: str = "127.0.0.1"
+    udp_port: int | None = None
 
     def __post_init__(self):
+        if self.udp_port is not None and not 1 <= self.udp_port <= 65535:
+            raise ValueError("GATEWAY_UDP_PORT must be between 1 and 65535")
         if self.backend_mode == "mock":
             loopback_url(self.backend_url, "/api/test-gateway")
         elif self.backend_mode == "render-test":
@@ -103,6 +107,8 @@ class Settings:
             raise ValueError("GATEWAY_EVENT_COALESCE_MS must be off or an integer from 0 to 1000")
         return cls(
             gateway_id=gateway_id,
+            udp_host=os.getenv("GATEWAY_UDP_HOST", "127.0.0.1"),
+            udp_port=int(os.environ["GATEWAY_UDP_PORT"]) if os.getenv("GATEWAY_UDP_PORT") else None,
             db_path=Path(os.environ.get("GATEWAY_DB_PATH", f".local-runtime/gateway-{mode}.db")),
             receive_token=env_token("GATEWAY_RECEIVE_TOKEN"),
             upload_token=env_token("GATEWAY_UPLOAD_TOKEN"),

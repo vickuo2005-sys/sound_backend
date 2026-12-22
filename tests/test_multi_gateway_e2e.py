@@ -133,7 +133,7 @@ class Lab:
             "OBSERVATION_LIVE_TRACKING_MAX_AGE_MS": str(max_age_ms),
         })
 
-    def gateway(self, key):
+    def gateway(self, key, udp_port=None):
         self.launch(f"g{key}", ["-m", "local_gateway", "gateway"], {
             "GATEWAY_ID": f"gateway-{key}",
             "GATEWAY_DB_PATH": str(self.path(key)),
@@ -145,6 +145,7 @@ class Lab:
             "GATEWAY_HTTP_TIMEOUT_SECONDS": "1.5",
             "GATEWAY_RETRY_BASE_SECONDS": "0.2",
             "GATEWAY_RETRY_MAX_SECONDS": "0.8",
+            **({"GATEWAY_UDP_PORT": str(udp_port)} if udp_port is not None else {}),
         })
 
     def relay(self, key):
@@ -543,3 +544,52 @@ def test_fifty_episode_benchmark(lab):
     if path := os.getenv("MULTI_GATEWAY_BENCHMARK_OUTPUT"):
         Path(path).write_text(output + "\n", encoding="utf-8")
     print(output)
+
+
+
+def test_firmware_udp_and_phone_share_real_cloud_pipeline(lab):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        udp_port = listener.getsockname()[1]
+    lab.cloud()
+    lab.gateway("A", udp_port)
+    lab.relay("A")
+    now = utc_ms()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        def firmware(node, sequence, *, detected=True):
+            data = report(node, "firmware-e2e", now, stamp=now)
+            data.update(version=1, sequence=sequence, battery=None)
+            data.pop("timestamp_ms")
+            if not detected:
+                data.update(event_id="firmware-background", event_time_ms=now,
+                            label="background", confidence=1.0, detected=False)
+            payload = json.dumps(data).encode()
+            sender.sendto(payload, ("127.0.0.1", udp_port))
+            return payload
+
+        first = firmware(1, 427)
+        lab.wait(lambda: next((g for g in lab.groups() if g["node_count"] == 1), None),
+                 "firmware single node")
+        firmware(2, 428)
+        segment = lab.wait(lambda: next((g for g in lab.groups() if g["node_count"] == 2), None),
+                           "firmware two node")
+        assert segment["region_geojson"]["type"] == "LineString"
+        # The phone simulator's original HTTP contract reaches the same durable pipeline.
+        lab.push("A", report(3, "firmware-e2e", now, stamp=now))
+        polygon = lab.wait(lambda: next((g for g in lab.groups() if g["node_count"] == 3), None),
+                           "mixed three-node polygon")
+        assert polygon["region_geojson"]["type"] == "Polygon" and polygon["id"] == segment["id"]
+        firmware(4, 429, detected=False)
+        sender.sendto(first, ("127.0.0.1", udp_port))
+    lab.processed(4)
+    def delivered():
+        stats = lab.stats("A")
+        if stats["pending_reports"] == 0 and stats["duplicate_reports"] == 1:
+            return stats
+
+    stats = lab.wait(delivered, "cloud ACK and UDP dedup")
+    assert stats["last_upload"]["reason"] == "render_persisted_ack"
+    assert stats["firmware_udp"]["distinct_nodes"] == 3
+    assert lab.count("events") == 3
+    assert run_sql(lab.dsn, "SELECT battery FROM device_status WHERE device_id='node_01'") == [(None,)]
+    assert run_sql(lab.dsn, "SELECT payload->>'event_id', payload->>'label' FROM gateway_cloud_reports WHERE device_id='node_04'") == [(None, None)]

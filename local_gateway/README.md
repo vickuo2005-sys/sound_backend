@@ -81,7 +81,7 @@ $env:GATEWAY_UPLOAD_TOKEN = [System.Net.NetworkCredential]::new(
 ## 傳輸契約與可靠性
 
 - 外層為 `schema_version`、`gateway_id`、`reports`。每包最多 32 個不同節點及 64 筆回報。新契約獨立於舊 `TelemetryV1`。
-- `timestamp_ms` 是節點建立回報的 UTC 毫秒時間。`event_time_ms` 記錄事件的時間。兩者會隨回報原樣轉送及重試。GPS 座標成對提供。可空欄位在批次中會正規化為 `null`。`battery` 採必填整數百分比。
+- `timestamp_ms` 是節點建立回報的 UTC 毫秒時間。`event_time_ms` 記錄事件的時間。兩者會隨回報原樣轉送及重試。GPS 座標成對提供。可空欄位在批次中會正規化為 `null`。`battery` 採必填整數百分比或 null（未知電量）。
 - Gateway 在未打包的第一筆進入後預設最多等 1 秒，累積 64 筆可立即打包。每批依接收順序選取，單一節點可獨立成批。超過上限的回報會完整保留在 SQLite 等下一包。
 - `POST /v1/reports` 使用 `x-gateway-token`。SQLite 成功提交後，新資料回 `201 {"status":"accepted"}`，已接收的重複資料回 `200 {"status":"duplicate"}`。`401` 表示 Token 錯誤，`422` 表示資料驗證失敗，`503` 表示本地儲存暫時不可用。
 - 偵測事件按 `device_id + event_id` 去重，同一鍵以先提交的內容為準。例行回報使用同一節點的完整正規化 JSON SHA-256，其中包含 `timestamp_ms`。同一毫秒可有多筆不同內容。兩筆內容完全相同的例行回報會合併，時間戳也無法用來辨識所有漏包。
@@ -106,3 +106,8 @@ Remove-Item Env:DATABASE_URL,Env:GOOGLE_APPLICATION_CREDENTIALS -ErrorAction Sil
 3. 若需涵蓋手機離線或重啟，手機先持久化待送回報，等 Gateway 確認再完成。對逾時、連線失敗、`503` 退避重送。對驗證或認證失敗保留診斷。
 4. BR Simulator 的預設端點限 loopback。手機對接前需安排 Gateway 的 LAN 位址、Windows 防火牆與安全傳輸，並設定手機端 Token 的儲存與更換方式。
 5. V1 保留已送達及失敗的 SQLite 紀錄供去重與診斷。長期運行需規劃磁碟保留與永久失敗的人工復原流程。實體時鐘校正、來源關聯、正式入庫和 Dashboard 待後續階段。
+
+
+## 實體韌體 UDP
+
+UDP 接收預設關閉。設定 `GATEWAY_UDP_HOST` 和 `GATEWAY_UDP_PORT=7892` 後，原始 v1 韌體 JSON 會與 HTTP 回報共用 SQLite 佇列。完整原始欄位及 Windows 啟停說明見 [Firmware BR 手冊](../tools/firmware_br/README.md)。

@@ -44,7 +44,7 @@ class NodeReport(BaseModel):
     event_time_ms: TimestampMs | None = None
     label: Label | None = None
     confidence: Annotated[float, Field(ge=0, le=1)] | None = None
-    battery: Annotated[int, Field(ge=0, le=100)]
+    battery: Annotated[int, Field(ge=0, le=100)] | None
 
     @model_validator(mode="after")
     def validate_groups(self):

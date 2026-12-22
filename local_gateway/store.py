@@ -41,6 +41,18 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 CREATE INDEX IF NOT EXISTS inbox_unbatched ON inbox(id) WHERE outbox_id IS NULL;
 CREATE INDEX IF NOT EXISTS inbox_outbox ON inbox(outbox_id);
+CREATE TABLE IF NOT EXISTS firmware_receipts (
+    digest TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    raw_json TEXT NOT NULL,
+    timestamp_source TEXT NOT NULL,
+    source_address TEXT NOT NULL,
+    first_received_at_ms INTEGER NOT NULL,
+    last_received_at_ms INTEGER NOT NULL,
+    datagrams INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS firmware_receipts_device ON firmware_receipts(device_id, sequence);
 """
 
 
@@ -85,7 +97,7 @@ class Store:
             if tuple(stored) != expected:
                 raise ValueError("Use a separate GATEWAY_DB_PATH when changing gateway or destination")
 
-    def receive(self, report: NodeReport) -> bool:
+    def receive(self, report: NodeReport, *, firmware: dict | None = None) -> bool:
         body = report.model_dump_json()
         if report.detected:
             identity = f"event:{report.event_id}"
@@ -93,6 +105,18 @@ class Store:
             identity = "periodic:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
 
         with self.connect(write=True) as connection:
+            if firmware is not None:
+                received = utc_ms()
+                connection.execute(
+                    """
+                    INSERT INTO firmware_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(digest) DO UPDATE SET
+                        last_received_at_ms=excluded.last_received_at_ms,
+                        datagrams=firmware_receipts.datagrams+1
+                    """,
+                    (firmware["digest"], report.device_id, firmware["sequence"], firmware["raw_json"],
+                     firmware["timestamp_source"], firmware["source_address"], received, received),
+                )
             result = connection.execute(
                 """
                 INSERT INTO inbox(device_id, identity, body, queued_at_ms) VALUES (?, ?, ?, ?)
@@ -252,6 +276,20 @@ class Store:
             "oldest_pending_age_ms": None if oldest is None else max(0, utc_ms() - oldest),
             "last_upload": None if latest is None else dict(latest),
         }
+
+    def firmware_stats(self) -> dict:
+        with self.connect() as connection:
+            summary = dict(connection.execute(
+                """SELECT COALESCE(SUM(datagrams), 0) AS datagrams,
+                   COUNT(*) AS distinct_packets, COUNT(DISTINCT device_id) AS distinct_nodes
+                   FROM firmware_receipts"""
+            ).fetchone())
+            recent = connection.execute(
+                """SELECT device_id, sequence, timestamp_source, source_address, datagrams,
+                   last_received_at_ms FROM firmware_receipts
+                   ORDER BY last_received_at_ms DESC LIMIT 10"""
+            ).fetchall()
+        return {**summary, "recent": [dict(row) for row in recent]}
 
     def report_timing(self, device_id: str, timestamp_ms: int) -> list[dict]:
         with self.connect() as connection:

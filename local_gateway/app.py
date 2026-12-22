@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from .config import Settings
 from .contracts import MAX_TIMESTAMP_MS, NodeReport, utc_ms
 from .store import Store
+from .firmware_udp import FirmwareReceiver
 from .uploader import retry_delay_ms, upload
 
 logger = logging.getLogger(__name__)
@@ -115,13 +116,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with httpx.AsyncClient(
             timeout=settings.http_timeout, follow_redirects=False, trust_env=False
         ) as client:
+            receiver = None
+            transport = None
+            if settings.udp_port is not None:
+                receiver = FirmwareReceiver(store, app.state.incoming)
+                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: receiver, local_addr=(settings.udp_host, settings.udp_port)
+                )
+                logging.getLogger("uvicorn.error").info("Firmware UDP listening on %s:%s", settings.udp_host, settings.udp_port)
+            app.state.firmware_receiver = receiver
             app.state.workers = (
                 asyncio.create_task(build_loop(store, settings, app.state.incoming, outgoing)),
                 asyncio.create_task(upload_loop(store, settings, client, outgoing, app.state.incoming)),
             )
+            if receiver is not None:
+                app.state.workers += (asyncio.create_task(receiver.run()),)
             try:
                 yield
             finally:
+                if transport is not None:
+                    transport.close()
+                    try:
+                        await asyncio.wait_for(receiver.queue.join(), timeout=5)
+                    except TimeoutError:
+                        logger.warning("UDP queue did not finish before shutdown")
                 for task in app.state.workers:
                     task.cancel()
                 await asyncio.gather(*app.state.workers, return_exceptions=True)
@@ -157,7 +175,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/stats", dependencies=[authorized])
     def stats():
-        return {"backend_mode": settings.backend_mode, **store.stats()}
+        receiver = app.state.firmware_receiver
+        return {
+            "backend_mode": settings.backend_mode, **store.stats(),
+            "firmware_udp": {
+                **store.firmware_stats(), "enabled": receiver is not None,
+                **(receiver.stats() if receiver is not None else {}),
+            },
+        }
 
     @app.get("/debug/report-timing", dependencies=[authorized])
     def report_timing(
