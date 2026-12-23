@@ -2,3 +2,4 @@ fastapi
 pydantic>=2,<3
 httpx
 uvicorn
+websockets>=15,<17

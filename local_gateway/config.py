@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 
-from .contracts import CLOUD_BATCH_PATH, Identifier
+from .contracts import CLOUD_BATCH_PATH, CLOUD_WS_PATH, Identifier
 
 MOCK_URL = "http://127.0.0.1:8766/api/test-gateway"
 RENDER_TEST_URL = "https://sound-backend-staging.onrender.com/api/test-gateway"
@@ -66,6 +66,8 @@ class Settings:
     event_coalesce_ms: int | None = None
     udp_host: str = "127.0.0.1"
     udp_port: int | None = None
+    cloud_transport: str = "http"
+    wss_fallback: bool = True
 
     def __post_init__(self):
         if self.udp_port is not None and not 1 <= self.udp_port <= 65535:
@@ -81,10 +83,20 @@ class Settings:
                 loopback_url(self.backend_url, CLOUD_BATCH_PATH)
         else:
             raise ValueError("GATEWAY_BACKEND_MODE must be mock, render-test or render-ingest")
+        if self.cloud_transport not in {"http", "wss"}:
+            raise ValueError("GATEWAY_CLOUD_TRANSPORT must be http or wss")
+        if self.cloud_transport == "wss" and self.backend_mode != "render-ingest":
+            raise ValueError("WSS requires render-ingest mode")
         if self.retry_base > self.retry_max:
             raise ValueError("GATEWAY_RETRY_BASE_SECONDS must be at most GATEWAY_RETRY_MAX_SECONDS")
         if str(self.db_path) == ":memory:":
             raise ValueError("GATEWAY_DB_PATH must reference a persistent SQLite file")
+
+    @property
+    def websocket_url(self) -> str:
+        parsed = urlsplit(self.backend_url)
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        return f"{scheme}://{parsed.netloc}{CLOUD_WS_PATH}"
 
     @classmethod
     def from_env(cls):
@@ -105,7 +117,12 @@ class Settings:
             coalesce = ""
         if coalesce and (not coalesce.isascii() or not coalesce.isdecimal() or int(coalesce) > 1000):
             raise ValueError("GATEWAY_EVENT_COALESCE_MS must be off or an integer from 0 to 1000")
+        fallback = os.getenv("GATEWAY_WSS_HTTP_FALLBACK", "true").lower()
+        if fallback not in {"true", "false"}:
+            raise ValueError("GATEWAY_WSS_HTTP_FALLBACK must be true or false")
         return cls(
+            cloud_transport=os.getenv("GATEWAY_CLOUD_TRANSPORT", "http").lower(),
+            wss_fallback=fallback == "true",
             gateway_id=gateway_id,
             udp_host=os.getenv("GATEWAY_UDP_HOST", "127.0.0.1"),
             udp_port=int(os.environ["GATEWAY_UDP_PORT"]) if os.getenv("GATEWAY_UDP_PORT") else None,

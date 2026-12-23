@@ -17,7 +17,7 @@ from .config import Settings
 from .contracts import MAX_TIMESTAMP_MS, NodeReport, utc_ms
 from .store import Store
 from .firmware_udp import FirmwareReceiver
-from .uploader import retry_delay_ms, upload
+from .uploader import WebSocketUploader, retry_delay_ms, upload
 
 logger = logging.getLogger(__name__)
 
@@ -72,25 +72,30 @@ async def build_loop(
 
 async def upload_loop(
     store: Store, settings: Settings, client: httpx.AsyncClient,
-    wakeup: asyncio.Event, incoming: asyncio.Event,
+    wakeup: asyncio.Event, incoming: asyncio.Event, websocket: WebSocketUploader | None = None,
 ) -> None:
     # A restarted process may reclaim an attempt after its total HTTP timeout and grace period.
-    lease_ms = round((settings.http_timeout + 2) * 1000)
+    lease_ms = round(((3 * settings.http_timeout + 5) if websocket else (settings.http_timeout + 2)) * 1000)
     while True:
         wakeup.clear()
         try:
             claim, deadline = await asyncio.to_thread(store.claim, lease_ms)
             if claim is None:
+                if websocket is not None:
+                    await websocket.ensure_connected()
                 await wait_for_work(wakeup, deadline)
                 continue
-            result, latency = await upload(client, settings, claim.body)
+            if websocket is None:
+                result, latency = await upload(client, settings, claim.body)
+            else:
+                result, latency = await websocket.upload(client, claim.body)
             retry_ms = None
             if result.outcome == "retry":
                 retry_ms = retry_delay_ms(settings, claim.attempt, result.retry_after)
             await asyncio.to_thread(
                 store.finish, claim, outcome=result.outcome, reason=result.reason,
                 http_status=result.http_status, latency_ms=latency, retry_ms=retry_ms,
-                cloud_storage_ms=result.cloud_storage_ms,
+                cloud_storage_ms=result.cloud_storage_ms, transport=result.transport,
             )
             if settings.event_coalesce_ms:
                 incoming.set()
@@ -125,9 +130,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 logging.getLogger("uvicorn.error").info("Firmware UDP listening on %s:%s", settings.udp_host, settings.udp_port)
             app.state.firmware_receiver = receiver
+            websocket = WebSocketUploader(settings) if settings.cloud_transport == "wss" else None
+            app.state.cloud_websocket = websocket
             app.state.workers = (
                 asyncio.create_task(build_loop(store, settings, app.state.incoming, outgoing)),
-                asyncio.create_task(upload_loop(store, settings, client, outgoing, app.state.incoming)),
+                asyncio.create_task(upload_loop(store, settings, client, outgoing, app.state.incoming, websocket)),
             )
             if receiver is not None:
                 app.state.workers += (asyncio.create_task(receiver.run()),)
@@ -143,6 +150,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for task in app.state.workers:
                     task.cancel()
                 await asyncio.gather(*app.state.workers, return_exceptions=True)
+                if websocket is not None:
+                    await websocket.close()
 
     app = FastAPI(title="Local Gateway V1", lifespan=lifespan)
     app.add_exception_handler(RequestValidationError, validation_error)
@@ -177,7 +186,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def stats():
         receiver = app.state.firmware_receiver
         return {
-            "backend_mode": settings.backend_mode, **store.stats(),
+            "backend_mode": settings.backend_mode, "preferred_transport": settings.cloud_transport, **store.stats(),
+            "wss": app.state.cloud_websocket.stats() if app.state.cloud_websocket is not None else None,
             "firmware_udp": {
                 **store.firmware_stats(), "enabled": receiver is not None,
                 **(receiver.stats() if receiver is not None else {}),

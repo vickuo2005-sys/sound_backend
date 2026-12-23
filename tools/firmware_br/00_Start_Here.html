@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>硬體組 BR｜四步開始</title><style>
+*{box-sizing:border-box}body{font:16px/1.6 "Microsoft JhengHei",sans-serif;background:#f3f7f8;color:#173341;margin:0}main{max-width:760px;margin:25px auto;background:white;padding:28px 36px;border:1px solid #dae6e9;border-radius:12px}h1{font-size:28px;line-height:1.32;margin:0 0 8px;color:#155b55}p{margin:6px 0 12px}h2{font-size:20px;margin:19px 0 5px}section{border-top:1px solid #dde7e8;padding:12px 0}section h2{margin:0 0 6px}.num{color:#116c66;font-weight:bold}.tip{background:#e8f4ef;border-left:4px solid #13715d;padding:10px 14px;margin:8px 0}a{color:#116c66;overflow-wrap:anywhere}.sub{font-size:14px;color:#516575}code{font:0.92em Consolas,monospace;background:#eef3f5;padding:2px 5px;border-radius:3px}ul{padding-left:23px;margin:5px 0}li{margin:5px 0}table{border-collapse:collapse;width:100%;margin-top:10px}td,th{padding:7px 9px;border-bottom:1px solid #dae6e9;text-align:left;vertical-align:top}th{background:#eef3f5}@media(max-width:600px){main{margin:0;padding:20px}}@media print{main{margin:0;padding:0;border:0}section{break-inside:avoid}body{background:white}}
+</style></head>
+<body><main>
+<h1>硬體組 BR｜四步開始</h1>
+<p class="sub">正式 Gateway：gateway-01　｜　UDP Port：7892　｜　WSS 預設／HTTPS 相容</p>
+<p>請在硬體組自己的 Windows 電腦操作。開始前準備 Python 3.11 以上（含 py launcher）。若交付包內有 Gateway_Token.txt，使用其專用 Token；否則向管理者取得。</p>
+
+<section><h2><span class="num">1.</span> 解壓、雙擊啟動</h2>
+<p>完整解壓 ZIP，雙擊 <b>1_Start_BR.cmd</b>。首次會自動安裝依賴，出現 Token 提示時貼上 <code>gateway-01</code> 專用 Token（Gateway_Token.txt），並保持視窗開啟。</p>
+<p class="sub">尚未安裝 Python？<a href="https://www.python.org/downloads/windows/">下載 Windows Python</a>，安裝時保留 Python Launcher。</p></section>
+
+<section><h2><span class="num">2.</span> 讓硬體送資料</h2>
+<p>Wi-SUN BR 將 UDP 目的 IP 設為執行程式的 Windows 電腦實際網路 IPv4，目的 Port 填 <b>7892</b>。開啟 Node，送出幾筆實際回報。</p>
+<p class="sub">不知道 Windows IP 時，在 CMD 輸入 <code>ipconfig</code>，查看與 BR 連接的網路介面。</p></section>
+
+<section><h2><span class="num">3.</span> 雙擊查詢狀態</h2>
+<p>雙擊 <b>2_Check_Status.cmd</b>，確認這三項：</p>
+<table><thead><tr><th>畫面顯示</th><th>成功條件</th></tr></thead><tbody>
+<tr><td>UDP received</td><td>數字隨硬體回報增加</td></tr>
+<tr><td>Cloud ACK</td><td><code>render_persisted_ack</code></td></tr><tr><td>Last link</td><td>WSS（預設）；HTTPS 代表成功回退或手動選擇 HTTPS</td></tr>
+<tr><td>Pending</td><td>上傳完成回到 0</td></tr>
+</tbody></table></section>
+
+<section><h2><span class="num">4.</span> 打開 Dashboard 驗收</h2>
+<p><a href="https://sound-backend.onrender.com/dashboard"><b>開啟正式 Dashboard</b></a></p>
+<ul><li>「節點管理」找到今天的實體 device_id 與最新回報時間。</li><li>用實際音源觸發 drone 偵測，再到「事件查詢」查看新事件。Background 回報只更新節點狀態。</li></ul>
+<div class="tip"><b>成功！</b>　Windows 已收到、Cloud ACK 成功、Dashboard 顯示同一個節點的新資料。請將狀態畫面和 Dashboard 截圖回傳。</div></section>
+<p><b>結束時：</b>雙擊 <b>3_Stop_BR.cmd</b>；下次直接再雙擊啟動。保留解壓資料夾與 SQLite，待送資料會續傳。</p>
+<p class="sub">需要強制 HTTPS 時，在 config.json 將 cloud_transport 改為 http、重啟；不必改網址或重建 SQLite。WSS 可自動回退 HTTPS。</p><p class="sub">有問題時先確認 7892/UDP、Windows 防火牆及 Token；詳細排查請看 README.md。首次 Dashboard 更新可能需要等待數十秒。</p>
+</main></body></html>
+

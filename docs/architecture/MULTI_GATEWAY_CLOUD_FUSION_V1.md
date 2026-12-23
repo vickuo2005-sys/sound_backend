@@ -11,8 +11,8 @@ flowchart LR
     N4["Node 04"] --> BRB
     BRA -->|"單筆 JSON"| A["Gateway A · SQLite"]
     BRB -->|"單筆 JSON"| B["Gateway B · SQLite"]
-    A -->|"HTTPS 批次"| API["FastAPI"]
-    B -->|"HTTPS 批次"| API
+    A -->|"WSS 批次 / HTTPS 回退"| API["FastAPI"]
+    B -->|"WSS 批次 / HTTPS 回退"| API
     API -->|"先提交，再 ACK"| PG["PostgreSQL · 批次、來源、待處理紀錄"]
     PG --> F["既有 Event Fusion"]
     F --> L["既有 Localization"]
@@ -29,6 +29,7 @@ flowchart LR
 
 | 介面 | 行為 |
 |---|---|
+| WSS /api/gateway/v1/ws | 長連線，與 HTTPS 共用入庫；正式套件預設。見 [WSS 與 HTTPS 傳輸契約](GATEWAY_WSS_TRANSPORT.md)。 |
 | POST /api/gateway/v1/batches | x-upload-token 綁定 Gateway ID，驗證既有 gateway.telemetry.batch.v1。限制 128 KiB、64 筆且最多 32 個不同節點。 |
 | GET /api/gateway/v1/status | Dashboard 系統狀態讀取 Gateway ID、最近有效接收時間及經過的節點 ID／原始回報時間。 |
 | GET /api/gateway/v1/diagnostics/{gateway_id} | 使用該 Gateway 的 x-upload-token 讀取批次筆數、待處理／已處理及重試次數。 |

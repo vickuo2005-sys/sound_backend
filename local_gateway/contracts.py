@@ -6,6 +6,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 SCHEMA_VERSION = "gateway.telemetry.batch.v1"
 CLOUD_BATCH_PATH = "/api/gateway/v1/batches"
+CLOUD_WS_PATH = "/api/gateway/v1/ws"
 CLOUD_ACK_MESSAGE = "gateway batch persisted"
 MAX_REPORTS = 64
 MAX_NODES = 32

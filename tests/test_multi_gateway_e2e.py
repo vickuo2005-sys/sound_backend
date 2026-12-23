@@ -24,7 +24,7 @@ import pytest
 from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 
-from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, SCHEMA_VERSION, GatewayBatch, batch_digest, utc_ms
+from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, CLOUD_WS_PATH, SCHEMA_VERSION, GatewayBatch, batch_digest, utc_ms
 from local_gateway.smoke import stop_process
 from services.gateway_cloud import GatewayCloudStore
 
@@ -35,7 +35,7 @@ LAB_DB = re.compile(r"gateway_e2e_[0-9a-f]{12}")
 pytestmark = pytest.mark.skipif(not LAB_DSN, reason="Set MULTI_GATEWAY_TEST_PG_DSN to a disposable local PostgreSQL server")
 
 
-def run_sql(dsn, query, parameters=()):
+def run_sql(dsn, query, parameters=None):
     with closing(psycopg2.connect(dsn)) as db, db, db.cursor() as cursor:
         cursor.execute(query, parameters)
         return cursor.fetchall() if cursor.description else None
@@ -110,12 +110,38 @@ class Lab:
     def stop(self, name):
         stop_process(self.processes.pop(name))
 
-    def cloud(self, *, paused=False, enabled=True, max_age_ms=120000):
+    def cloud(self, *, paused=False, enabled=True, max_age_ms=120000, ws_fault=None):
         arguments = (
             ["-c", "import sys, main, uvicorn; main.gateway_cloud.paused=lambda: True; "
                    "uvicorn.run(main.app, port=int(sys.argv[-1]))"]
             if paused else ["-m", "uvicorn", "main:app"]
         )
+        if ws_fault == "disabled":
+            arguments = ["-m", "uvicorn", "main:app", "--ws", "none"]
+        elif ws_fault == "lost_ack":
+            arguments = ["-c", """
+import sys, uvicorn
+from fastapi import WebSocket
+from time import monotonic
+from services.gateway_cloud import GatewayCloud, authenticate
+original = GatewayCloud.websocket_ingest
+lost_ack = False
+
+async def lose_first_ack(self, websocket: WebSocket):
+    global lost_ack
+    if lost_ack:
+        return await original(self, websocket)
+    identity = authenticate(websocket.headers.get('x-upload-token'))
+    await websocket.accept()
+    text = await websocket.receive_text()
+    await self.admit_body(identity, text.encode('utf-8'), monotonic())
+    lost_ack = True
+    await websocket.close(code=1011)
+
+GatewayCloud.websocket_ingest = lose_first_ack
+import main
+uvicorn.run(main.app, port=int(sys.argv[-1]))
+"""]
         self.launch("cloud", arguments, {
             "DATABASE_URL": self.dsn,
             "APP_ENV": "development",
@@ -133,7 +159,7 @@ class Lab:
             "OBSERVATION_LIVE_TRACKING_MAX_AGE_MS": str(max_age_ms),
         })
 
-    def gateway(self, key, udp_port=None):
+    def gateway(self, key, udp_port=None, *, transport="http", fallback=True):
         self.launch(f"g{key}", ["-m", "local_gateway", "gateway"], {
             "GATEWAY_ID": f"gateway-{key}",
             "GATEWAY_DB_PATH": str(self.path(key)),
@@ -143,6 +169,8 @@ class Lab:
             "GATEWAY_UPLOAD_TOKEN": self.upload[f"gateway-{key}"],
             "GATEWAY_BATCH_INTERVAL_SECONDS": "0.20",
             "GATEWAY_HTTP_TIMEOUT_SECONDS": "1.5",
+            "GATEWAY_CLOUD_TRANSPORT": transport,
+            "GATEWAY_WSS_HTTP_FALLBACK": str(fallback).lower(),
             "GATEWAY_RETRY_BASE_SECONDS": "0.2",
             "GATEWAY_RETRY_MAX_SECONDS": "0.8",
             **({"GATEWAY_UDP_PORT": str(udp_port)} if udp_port is not None else {}),
@@ -547,12 +575,13 @@ def test_fifty_episode_benchmark(lab):
 
 
 
-def test_firmware_udp_and_phone_share_real_cloud_pipeline(lab):
+@pytest.mark.parametrize("transport", ["http", "wss"])
+def test_firmware_udp_and_phone_share_real_cloud_pipeline(lab, transport):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
         listener.bind(("127.0.0.1", 0))
         udp_port = listener.getsockname()[1]
     lab.cloud()
-    lab.gateway("A", udp_port)
+    lab.gateway("A", udp_port, transport=transport, fallback=False)
     lab.relay("A")
     now = utc_ms()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
@@ -589,7 +618,119 @@ def test_firmware_udp_and_phone_share_real_cloud_pipeline(lab):
 
     stats = lab.wait(delivered, "cloud ACK and UDP dedup")
     assert stats["last_upload"]["reason"] == "render_persisted_ack"
+    assert stats["last_upload"]["transport"] == transport
+    if transport == "wss":
+        assert stats["wss"]["connected"] and stats["wss"]["connections"] == 1
+        assert stats["wss"]["https_fallback_attempts"] == 0
     assert stats["firmware_udp"]["distinct_nodes"] == 3
     assert lab.count("events") == 3
     assert run_sql(lab.dsn, "SELECT battery FROM device_status WHERE device_id='node_01'") == [(None,)]
     assert run_sql(lab.dsn, "SELECT payload->>'event_id', payload->>'label' FROM gateway_cloud_reports WHERE device_id='node_04'") == [(None, None)]
+
+
+
+def test_cross_protocol_dedup_authentication_and_heartbeat(lab):
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
+    lab.cloud()
+    ws_url = lab.url("cloud", CLOUD_WS_PATH).replace("http://", "ws://")
+    with pytest.raises(InvalidStatus):
+        with connect(ws_url, additional_headers={"x-upload-token": "invalid"}, proxy=None):
+            pass
+
+    now = utc_ms()
+    first = lab.batch("A", [report(1, "cross", now)])
+    second = lab.batch("A", [report(2, "cross", now + 100)])
+    first_body = GatewayBatch.model_validate(first).model_dump_json()
+    second_body = GatewayBatch.model_validate(second).model_dump_json()
+
+    with connect(ws_url, additional_headers={"x-upload-token": lab.upload["gateway-A"]}, proxy=None) as ws:
+        assert ws.ping(b"heartbeat").wait(timeout=3)
+        ws.send("invalid JSON")
+        error = json.loads(ws.recv(timeout=3))
+        assert error["type"] == "error" and error["http_status"] == 422
+        ws.send(first_body)
+        ack = json.loads(ws.recv(timeout=6))
+        assert ack["type"] == "ack" and ack["http_status"] == 201
+        assert ack["accepted_reports"] == 1 and ack["digest"] == batch_digest(first_body)
+        duplicate = lab.cloud_post(first)
+        assert duplicate.status_code == 200 and duplicate.json()["duplicate"] is True
+        created = lab.cloud_post(second)
+        assert created.status_code == 201 and created.json()["accepted_reports"] == 1
+        ws.send(second_body)
+        ack = json.loads(ws.recv(timeout=6))
+        assert ack["type"] == "ack" and ack["http_status"] == 200
+        assert ack["duplicate"] and ack["accepted_reports"] == 0
+        assert ack["digest"] == batch_digest(second_body)
+        # Same event with a different Gateway and batch digest is also deduplicated.
+        different_gateway = lab.batch("B", [first["reports"][0]])
+        assert lab.cloud_post(different_gateway, key="B").json()["accepted_reports"] == 0
+        ws.send(GatewayBatch.model_validate(different_gateway).model_dump_json())
+        assert json.loads(ws.recv(timeout=6))["http_status"] == 403
+
+    lab.processed(2)
+    assert lab.count("gateway_cloud_reports") == 2
+    assert lab.count("events") == 2
+    assert lab.count("event_group_observations") == 2
+    (group,) = lab.groups()
+    assert group["node_count"] == 2 and group["region_geojson"]["type"] == "LineString"
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_committed_batch_with_lost_wss_ack_is_retried_once(lab, fallback):
+    lab.cloud(ws_fault="lost_ack")
+    lab.gateway("A", transport="wss", fallback=fallback)
+    lab.relay("A")
+    lab.push("A", report(1, "lost-ack", utc_ms()))
+    lab.processed(1)
+
+    def delivered():
+        stats = lab.stats("A")
+        if stats["delivered_batches"] == 1:
+            return stats
+
+    stats = lab.wait(delivered, "lost ACK recovery")
+    assert stats["pending_reports"] == stats["failed_reports"] == 0
+    assert stats["last_upload"]["reason"] == "render_persisted_ack"
+    assert stats["last_upload"]["http_status"] == 200
+    assert stats["last_upload"]["transport"] == ("http" if fallback else "wss")
+    assert stats["wss"]["https_fallback_attempts"] == int(fallback)
+    if not fallback:
+        assert stats["retries"] >= 1 and stats["wss"]["connections"] >= 2
+    assert lab.count("gateway_cloud_batches") == lab.count("gateway_cloud_reports") == lab.count("events") == 1
+
+
+def test_old_https_api_and_fallback_when_websocket_unavailable(lab):
+    lab.cloud(ws_fault="disabled")
+    lab.gateway("A", transport="wss", fallback=True)
+    lab.relay("A")
+    lab.push("A", report(1, "fallback", utc_ms()))
+    lab.processed(1)
+    def delivered():
+        stats = lab.stats("A")
+        if stats["delivered_batches"] == 1:
+            return stats
+
+    stats = lab.wait(delivered, "HTTP fallback")
+    assert stats["last_upload"]["transport"] == "http"
+    assert stats["wss"]["https_fallback_attempts"] >= 1
+    assert lab.count("events") == 1
+
+
+def test_wss_outage_and_restart_recover_same_sqlite_queue(lab):
+    lab.cloud()
+    lab.gateway("A", transport="wss", fallback=False)
+    lab.relay("A")
+    lab.wait(lambda: lab.stats("A")["wss"]["connected"], "initial WSS connection")
+    lab.stop("cloud")
+    lab.push("A", report(1, "offline-wss", utc_ms()))
+    lab.wait(lambda: lab.stats("A")["pending_reports"] == 1, "queued offline WSS data")
+    lab.stop("gA")
+    lab.cloud()
+    lab.gateway("A", transport="wss", fallback=False)
+    lab.processed(1)
+    lab.wait(lambda: lab.stats("A")["delivered_batches"] == 1, "recovered SQLite WSS ack")
+    stats = lab.stats("A")
+    assert stats["last_upload"]["transport"] == "wss"
+    assert stats["pending_reports"] == 0 and lab.count("events") == 1

@@ -18,8 +18,15 @@ if (!$PythonExe) {
         if ($NoInstall) { throw 'Missing .venv. Run without -NoInstall first.' }
         & py -3 -m venv (Join-Path $PSScriptRoot '.venv')
         if ($LASTEXITCODE) { throw 'Python venv creation failed. Install Python 3.11+ with py launcher.' }
+    }
+    # An unpacked upgrade may reuse an earlier venv without the new WSS dependency.
+    $requirementsHash = (Get-FileHash -LiteralPath 'requirements.txt' -Algorithm SHA256).Hash
+    $installedMarker = Join-Path $PSScriptRoot '.venv\gateway-requirements.sha256'
+    if (!$NoInstall -and (!(Test-Path -LiteralPath $installedMarker) -or
+        (Get-Content -LiteralPath $installedMarker -Raw).Trim() -ne $requirementsHash)) {
         & $venvPython -m pip install -r requirements.txt
         if ($LASTEXITCODE) { throw 'Dependency installation failed.' }
+        Set-Content -LiteralPath $installedMarker -Value $requirementsHash -Encoding ascii
     }
     $PythonExe = $venvPython
 }
@@ -35,9 +42,13 @@ if ($Mode -eq 'Production') {
     }
     $env:GATEWAY_BACKEND_MODE = 'render-ingest'
     $env:GATEWAY_BACKEND_URL = "$backend/api/gateway/v1/batches"
+    $env:GATEWAY_CLOUD_TRANSPORT = if ($config.cloud_transport) { [string]$config.cloud_transport } else { 'wss' }
+    $env:GATEWAY_WSS_HTTP_FALLBACK = if ($null -ne $config.wss_http_fallback) { $config.wss_http_fallback.ToString().ToLowerInvariant() } else { 'true' }
 } else {
     $env:GATEWAY_BACKEND_MODE = 'mock'
     $env:GATEWAY_BACKEND_URL = 'http://127.0.0.1:8766/api/test-gateway'
+    $env:GATEWAY_CLOUD_TRANSPORT = 'http'
+    $env:GATEWAY_WSS_HTTP_FALLBACK = 'true'
 }
 function Read-LocalSecret($name, $prompt, $random) {
     $path = Join-Path $runtime $name
@@ -63,6 +74,7 @@ $env:GATEWAY_RETRY_BASE_SECONDS = [string]$config.retry_base_seconds
 $env:GATEWAY_RETRY_MAX_SECONDS = [string]$config.retry_max_seconds
 $env:GATEWAY_EVENT_COALESCE_MS = if ($Mode -eq 'Mock') { 'off' } else { [string]$config.event_coalesce_ms }
 Write-Host "Mode=$Mode Gateway=$($config.gateway_id) UDP=$($config.udp_host):$($config.udp_port) HTTP=$($config.http_host):$($config.http_port)"
+Write-Host "Cloud transport: $env:GATEWAY_CLOUD_TRANSPORT (HTTPS fallback: $env:GATEWAY_WSS_HTTP_FALLBACK)"
 Write-Host "Database: $env:GATEWAY_DB_PATH"
 try {
     & $PythonExe run_br.py --runtime $runtime --host $config.http_host --port $config.http_port --mode $Mode.ToLowerInvariant()

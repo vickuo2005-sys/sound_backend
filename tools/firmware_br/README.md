@@ -2,15 +2,16 @@
 
 ## 使用方式
 
-本工具將 Wi-SUN BR 送往 Windows 的單節點 UDP JSON 接收後，轉為既有 Gateway 契約，寫入本機 SQLite、批次組包，以上傳專用 Token 經 HTTPS 傳送到正式雲端。手機 C 的 HTTP 轉送亦使用同一收件及組包程序。
+本工具將 Wi-SUN BR 送往 Windows 的單節點 UDP JSON 接收後，轉為既有 Gateway 契約，寫入本機 SQLite、批次組包，以上傳專用 Token 經 WSS 長連線傳送到正式雲端，連線或 ACK 無法確認時可自動回退 HTTPS。手機 C 的 HTTP 轉送亦使用同一收件及組包程序。
 
-正式端點為 https://sound-backend.onrender.com/api/gateway/v1/batches ，Dashboard 為 https://sound-backend.onrender.com/dashboard 。
+正式 WSS 端點為 wss://sound-backend.onrender.com/api/gateway/v1/ws ；既有 HTTPS 端點為 https://sound-backend.onrender.com/api/gateway/v1/batches ，Dashboard 為 https://sound-backend.onrender.com/dashboard 。
 
 ### 1. 安裝、設定及啟動
 
 1. 將 ZIP 完整解壓到硬體組 Windows 電腦的可寫目錄，例如 D:\Firmware_BR_Release。需 Python 3.11 以上（含 py launcher）、PowerShell、可連網安裝依賴。首次啟動會在解壓目錄建立獨立 .venv 並安裝 requirements.txt。
 2. 複製 config.example.json 為 config.json，依 Wi-SUN BR 實際 Windows 介面設定 udp_host、udp_port。預設 0.0.0.0:7892 監聽所有 IPv4 介面，亦可填指定本機 IPv4。http_host 預設 127.0.0.1，僅供本機操作。手機 DEMO 時改為 Windows Wi-Fi IPv4 或 0.0.0.0，http_port 保持 8765。
-3. 在此資料夾開啟 PowerShell，執行下列指令。若因執行原則禁止本機腳本，可使用該行的 process-scope 執行方式。
+3. 預設透過 `cloud_transport: "wss"` 與 `wss_http_fallback: true` 上傳。若以前的 `config.json` 缺少這兩個欄位，新版啟動時也會使用 WSS 與 HTTPS 回退。若現場網路只允許 HTTPS POST，可將 `cloud_transport` 改成 `"http"`，重啟後生效。兩種模式共用原 SQLite 及 Gateway ID。
+4. 在此資料夾開啟 PowerShell，執行下列指令，或直接雙擊 `1_Start_BR.cmd`。若因執行原則禁止本機腳本，可使用該行的 process-scope 執行方式。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start_br.ps1
@@ -53,7 +54,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop_br.ps1 -Mode Mock
 
 - firmware_udp.datagrams 為已完成持久化的 UDP 含重送總數，distinct_nodes 為 UDP 來源節點數。recent 顯示近期節點、sequence、來源 IP 與時間來源。
 - received_reports、distinct_nodes 為 HTTP 與 UDP 共用 SQLite 的唯一回報計數，duplicate_reports 為去重數。
-- pending_reports 為未完成組包或上傳，delivered_batches 為雲端 ACK 批次。正式成功要見 last_upload.reason 為 render_persisted_ack，pending_reports 逐步回到 0。Mock 成功則為 mock_backend_ack。
+- pending_reports 為未完成組包或上傳，delivered_batches 為雲端 ACK 批次。正式成功要見 last_upload.reason 為 render_persisted_ack，last_upload.transport 顯示實際 wss／https，pending_reports 逐步回到 0。Mock 成功則為 mock_backend_ack。
+- preferred_transport 為偏好的通道；wss.connected 顯示長連線狀態，wss.connections ／ connection_failures ／ https_fallback_attempts 表示重連及回退重送。即使連線斷開，資料仍會保留並依退避重送。
 - retries、errors、failed_reports、last_upload.http_status、last_upload.reason 與 firmware_udp.invalid_datagrams、dropped_datagrams、storage_errors 為除錯欄位。UDP 錯誤累計於程序本次執行，已接受的 raw receipts 及上傳統計跨重啟保存。
 - 最新日誌為 .runtime-production\gateway.log。Mock 資料在 .runtime-mock。
 - Dashboard 查看對應節點、事件與融合區域。首次冷啟動或雲端處理佇列可能需要等待。background 僅更新節點狀態，偵測事件須使用系統支援的警報 label 及近期有效事件時間。
@@ -86,3 +88,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop_br.ps1 -Mode Mock
 - Port 已占用：停止本套件舊實例或確認既有應用程序後選擇可用 Port；手機 C 及 Wi-SUN BR 的目的 Port 必須同步修改。
 
 DPAPI 憑證、SQLite 資料和日誌位於解壓目錄 runtime 資料夾，部署版 ZIP 不包含憑證或既有資料庫。交付給硬體組時，正式專用 Token 請另走安全管道。
+
+### WSS 與既有 HTTPS
+
+- WSS 建立連線時沿用 x-upload-token Header，使用標準 TLS 憑證驗證。預設 WebSocket Ping/Pong 心跳每 20 秒，10 秒未回應視為失聯。連線發生錯誤或 ACK 未確認，Gateway 自動重連並使用相同 SQLite 批次；允許回退時可經既有 HTTPS API重送。
+- HTTPS POST URL、GatewayBatch 原封包、認證、ACK 與 PostgreSQL 去重保持相容。舊版交付包可繼續使用 HTTPS，手機的本地 HTTP 及實體韌體 UDP 不受影響。
+- 雲端 WSS 接收及 ACK 契約詳見架構規格。切換通道不需新建資料庫。

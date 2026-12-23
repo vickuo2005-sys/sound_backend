@@ -12,12 +12,12 @@ from dataclasses import dataclass
 from time import monotonic
 from typing import Annotated
 
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 from psycopg2 import Error as PostgresError
 from psycopg2.extras import Json, execute_values
 
-from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, GatewayBatch, NodeReport, batch_digest, utc_ms
+from local_gateway.contracts import CLOUD_ACK_MESSAGE, CLOUD_BATCH_PATH, CLOUD_WS_PATH, GatewayBatch, NodeReport, batch_digest, utc_ms
 
 from services import gateway_latency
 
@@ -397,6 +397,7 @@ class GatewayCloud:
         self.wakeup = None
         self.router = APIRouter()
         self.router.add_api_route(BATCH_PATH, self.ingest, methods=["POST"])
+        self.router.add_api_websocket_route(CLOUD_WS_PATH, self.websocket_ingest)
         self.router.add_api_route("/api/gateway/v1/status", self.status, methods=["GET"])
         self.router.add_api_route("/api/gateway/v1/diagnostics/{gateway_id}", self.diagnostics, methods=["GET"])
 
@@ -411,6 +412,13 @@ class GatewayCloud:
             if len(body) + len(chunk) > MAX_BODY_BYTES:
                 raise HTTPException(413, "Gateway batch too large")
             body.extend(chunk)
+        result = await self.admit_body(identity, body, started)
+        response.status_code = 200 if result["duplicate"] else 201
+        return result
+
+    async def admit_body(self, identity: str, body: bytes | bytearray, started: float) -> dict:
+        if len(body) > MAX_BODY_BYTES:
+            raise HTTPException(413, "Gateway batch too large")
         try:
             batch = GatewayBatch.model_validate_json(body)
             if any("\0" in value for value in (
@@ -431,10 +439,56 @@ class GatewayCloud:
             raise HTTPException(503, "Gateway storage unavailable") from None
         if self.wakeup is not None:
             self.wakeup.set()
-        response.status_code = 200 if result["duplicate"] else 201
         if validation_ms is not None:
             logger.info("Gateway batch digest=%s received_mono=%.9f", result["digest"], started)
         return result
+
+    async def websocket_ingest(self, websocket: WebSocket):
+        """A persistent authenticated channel; each text frame is one unchanged GatewayBatch."""
+        token = websocket.headers.get("x-upload-token")
+        try:
+            identity = authenticate(token)
+        except HTTPException:
+            # Deny the upgrade for disabled ingestion or invalid credentials.
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        try:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    return
+                text = message.get("text")
+                if text is None:
+                    await websocket.send_json({
+                        "type": "error", "http_status": 422, "detail": "Gateway batch must be a text frame"
+                    })
+                    continue
+                if len(text.encode("utf-8")) > MAX_BODY_BYTES:
+                    await websocket.close(code=1009)
+                    return
+                started = monotonic()
+                try:
+                    # Keep authorization and storage identical to the HTTPS route.
+                    if authenticate(token) != identity:
+                        raise HTTPException(403, "Gateway identity mismatch")
+                    result = await self.admit_body(identity, text.encode("utf-8"), started)
+                except HTTPException as exc:
+                    await websocket.send_json({
+                        "type": "error", "http_status": exc.status_code, "detail": exc.detail,
+                    })
+                    if exc.status_code in (401, 403, 404):
+                        await websocket.close(code=1008)
+                        return
+                else:
+                    await websocket.send_json({
+                        "type": "ack", "http_status": 200 if result["duplicate"] else 201, **result,
+                    })
+        except (WebSocketDisconnect, OSError):
+            # A commit may have succeeded even when the ACK could not arrive.
+            # The next submission uses the same persistent batch digest.
+            return
 
     def status(self, response: Response) -> dict:
         if not enabled():

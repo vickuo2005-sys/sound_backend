@@ -111,3 +111,11 @@ Remove-Item Env:DATABASE_URL,Env:GOOGLE_APPLICATION_CREDENTIALS -ErrorAction Sil
 ## 實體韌體 UDP
 
 UDP 接收預設關閉。設定 `GATEWAY_UDP_HOST` 和 `GATEWAY_UDP_PORT=7892` 後，原始 v1 韌體 JSON 會與 HTTP 回報共用 SQLite 佇列。完整原始欄位及 Windows 啟停說明見 [Firmware BR 手冊](../tools/firmware_br/README.md)。
+
+## 雲端 WSS 傳輸（正式 Windows 套件預設）
+
+指定 GATEWAY_BACKEND_MODE=render-ingest 和原 GATEWAY_BACKEND_URL，再設定 GATEWAY_CLOUD_TRANSPORT=wss，
+可使用相同雲端 origin 的 /api/gateway/v1/ws 長連線。GATEWAY_WSS_HTTP_FALLBACK=true（預設）會於 WSS
+連線失敗、暫時性錯誤或未驗證 ACK 時回退至既有 HTTPS API。指定 http 則只使用 HTTPS POST。
+本機 UDP、HTTP 入口與原 SQLite queue identity 皆維持不變，因此可直接切換。詳細規格見
+[Gateway WSS 與 HTTPS 傳輸契約](../docs/architecture/GATEWAY_WSS_TRANSPORT.md)。
