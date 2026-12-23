@@ -1,0 +1,33 @@
+<section id="view-gateway-test" class="view" aria-labelledby="gatewayTestTitle">
+    <div class="page-heading">
+        <div><h1 id="gatewayTestTitle" class="page-title">Gateway 測試回報</h1>
+        <p class="page-description">顯示 Local Gateway 的節點與事件回報，供三機驗收。</p></div>
+    </div>
+    <article class="card">
+        <div class="card-body">
+            <form id="gatewayTestForm" class="gateway-test-form">
+                <label for="gatewayTestToken">檢視 Token</label>
+                <input id="gatewayTestToken" class="select-control" type="password" autocomplete="off" required>
+                <button id="gatewayTestSubmit" class="action-button primary" type="submit">查看資料</button>
+                <button id="gatewayTestClear" class="ghost-button" type="button" hidden>結束檢視</button>
+            </form>
+            <p id="gatewayTestStatus" class="muted" role="status" aria-live="polite">輸入檢視 Token 以載入測試資料。</p>
+        </div>
+    </article>
+    <div id="gatewayTestData" hidden>
+        <article class="card">
+            <div class="card-header"><h2 class="card-title">節點最近回報</h2></div>
+            <div class="table-wrap"><table aria-label="Gateway 節點最近回報">
+                <thead><tr><th scope="col">節點</th><th scope="col">Gateway</th><th scope="col">回報時間</th><th scope="col">電量</th></tr></thead>
+                <tbody id="gatewayTestNodes"></tbody>
+            </table></div>
+        </article>
+        <article class="card">
+            <div class="card-header"><h2 class="card-title">最近偵測事件</h2></div>
+            <div class="table-wrap"><table aria-label="Gateway 最近偵測事件">
+                <thead><tr><th scope="col">節點</th><th scope="col">事件時間</th><th scope="col">模型標籤</th><th scope="col">信心值</th><th scope="col">事件 ID</th></tr></thead>
+                <tbody id="gatewayTestEvents"></tbody>
+            </table></div>
+        </article>
+    </div>
+</section>

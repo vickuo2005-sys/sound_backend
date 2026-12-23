@@ -1,0 +1,14 @@
+{
+  "gateway_id": "gateway-01",
+  "udp_host": "0.0.0.0",
+  "udp_port": 7892,
+  "http_host": "127.0.0.1",
+  "http_port": 8765,
+  "cloud_transport": "wss",
+  "wss_http_fallback": true,
+  "batch_interval_seconds": 1,
+  "http_timeout_seconds": 15,
+  "retry_base_seconds": 1,
+  "retry_max_seconds": 60,
+  "event_coalesce_ms": 50
+}
